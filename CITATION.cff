@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use justonce, please cite it as below."
+title: "justonce: exactly-once side effects with idempotency keys, atomic claims and an effect ledger"
+type: software
+authors:
+  - family-names: Sharma
+    given-names: Abhishek
+    email: abhicse24@gmail.com
+    orcid: "https://orcid.org/0009-0007-1103-2103"
+    affiliation: "IEEE Senior Member"
+version: 0.2.0
+date-released: 2026-08-21
+license: MIT
+doi: 10.5281/zenodo.22037136
+repository-code: "https://github.com/abhisheksharma2411/justonce"
+url: "https://abhisheksharma2411.github.io"
+keywords:
+  - idempotency
+  - exactly-once
+  - distributed systems
+  - payments
+  - python
