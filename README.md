@@ -575,6 +575,38 @@ burned here would silently disable all of it: the retry Celery schedules would
 arrive, find a terminal record, and return the failure without running. A
 raising body always releases the claim, `self.retry()` included.
 
+## Dramatiq: messages that are redelivered
+
+Dramatiq acks a message only after the actor returns, so a worker that dies
+mid-body leaves it unacked and another worker runs the body again. The
+`Retries` middleware re-enqueues a failed message with its original
+`message_id`, and a consumer that reconnects redelivers whatever was in flight.
+
+```python
+from dramatiq.middleware import CurrentMessage
+from justonce.integrations.dramatiq import idempotent_actor, register_check
+
+broker.add_middleware(CurrentMessage())   # needed only for the default key
+
+@dramatiq.actor(max_retries=5)
+@idempotent_actor(key=lambda order_id: operation_key("charge", order_id))
+def charge(order_id):
+    provider.charge(order_id)
+```
+
+**The decorator goes under `@dramatiq.actor`.** Put it above and it raises a
+`TypeError` at import, because it would otherwise be wrapping the `Actor` while
+Dramatiq runs the bare function. `register_check(broker)` returns the names of
+actors that were never wrapped at all, for a startup check. `async def` actors
+are refused for the same reason: the synchronous engine would record an
+unawaited coroutine and the body would never run.
+
+Omit `key=` and the key comes from the `message_id`, which covers every
+redelivery of one message but not two sends of one intent: `charge.send(order)`
+twice is two messages and two charges. A raising body always releases the claim,
+so the retry `Retries` schedules can run; keep `ttl_seconds` above the actor's
+`time_limit`, or a body still running can lose its lease to another worker.
+
 ## AWS Lambda: invocations that repeat by design
 
 Lambda retries a failed invocation on its own, and every source in front of it
@@ -634,7 +666,7 @@ in-flight (409) paths.
 The core is small on purpose. Most of the value is at the edges, and that's where help is most useful:
 
 - **A store for your database** — MySQL, DynamoDB, MongoDB, Redis, Spanner, D1. The contract is six methods, and [`justonce.conformance`](src/justonce/conformance.py) is an executable version of it. If your store passes the suite, it's correct by this project's definition.
-- **A framework integration** — Django, Flask, Celery, Dramatiq, Airflow, FastAPI middleware.
+- **A framework integration** — Airflow, Django views, or anything else with its own redelivery story. Celery, Dramatiq, Flask, ASGI and AWS Lambda are done.
 - **A provider adapter** — map `justonce` keys onto Stripe, Adyen, Razorpay, PayPal native idempotency, so both sides agree on identity.
 
 Adding a store is genuinely one file plus one conformance class. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [good first issues](https://github.com/abhisheksharma2411/justonce/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
