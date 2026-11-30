@@ -648,6 +648,41 @@ deduplicates *redeliveries of one message*, not two sends of one intent. If you
 need "this order is charged once however many times anything enqueues it", pass
 `key=` and build it from the order.
 
+## Agent tool calls: the repeats an agent makes
+
+An agent repeats tool calls for reasons no queue ever had. It retries a call
+that timed out, though the tool may have finished. It loses track of a call
+when its context is compacted and makes it again. Two agents on one task both
+decide the invoice needs sending.
+
+```python
+from justonce.integrations.agent_tools import agent_run, idempotent_tool, run_effects
+
+@idempotent_tool()
+def send_invoice(customer_id: str, amount_cents: int) -> str:
+    return billing.send_invoice(customer_id, amount_cents)
+
+with agent_run(task.id):          # one task, conversation, or run
+    agent.loop(tools=[send_invoice])
+
+run_effects(task.id)              # what did that run actually do?
+```
+
+The key is the run plus the call: the tool's name and its arguments, bound to
+the signature, so `send_invoice("c1", 500)` and
+`send_invoice(amount_cents=500, customer_id="c1")` are one call. Inside a run
+the same call returns the recorded result; `on_replay=` can mark it so the model
+knows it already did this. A different run is a different intent.
+
+A tool called **outside `agent_run` raises** rather than falling back to a
+global key, which would merge two users' identical requests into one. Arguments
+with no stable rendering — an object whose only form is `repr()` — are refused
+for the same reason; name them, and anything the model rephrases on every
+attempt, in `ignore=`. Sync and async tools both work, and the wrapper keeps
+the signature, so a framework that builds the tool schema from it sees the
+same tool. `tool_call_key(name, arguments)` gives a dispatcher holding a raw
+tool call the same key the decorator uses.
+
 ## FastAPI payment example
 
 The copyable [`examples/fastapi_payment.py`](examples/fastapi_payment.py) endpoint accepts an
