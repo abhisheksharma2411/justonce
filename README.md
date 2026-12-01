@@ -607,6 +607,39 @@ twice is two messages and two charges. A raising body always releases the claim,
 so the retry `Retries` schedules can run; keep `ttl_seconds` above the actor's
 `time_limit`, or a body still running can lose its lease to another worker.
 
+## RQ: jobs that run again with the same id
+
+RQ runs a job again under the same job id when a worker dies mid-job (the
+abandoned-job cleanup re-enqueues it if it has retries left), when `Retry`
+re-enqueues a job that raised, and when someone runs `rq requeue`.
+
+```python
+from rq import Retry
+from justonce.integrations.rq import idempotent_job
+
+@idempotent_job(key=lambda order_id: operation_key("charge", order_id))
+def charge(order_id):
+    return provider.charge(order_id)
+
+queue.enqueue(charge, order.id, retry=Retry(max=3))
+```
+
+**The lease comes from the job's timeout.** RQ stops a body at its
+`job_timeout` and kills the work horse soon after, so the wrapper knows how long
+the body can run and uses that, plus two minutes, as the claim's lease. The
+engine's fifteen-minute default would be wrong both ways: a one-hour job would
+lose its lease while still running, and a short job that crashed would hold its
+key long after RQ wanted to retry it. A `ttl_seconds=` shorter than the job
+timeout is refused before claiming. A job with `job_timeout=-1` uses the
+engine's lease.
+
+Omit `key=` and the key is the function plus RQ's job id. That covers every
+re-run of one job but not two enqueues of one intent. A raising body always
+releases the claim so `Retry` can run it again. `async def` jobs work too, with
+the engine set by `configure_async`. Decorator order with `@rq.decorators.job`
+does not matter, because RQ imports the job by name and gets the wrapper either
+way.
+
 ## AWS Lambda: invocations that repeat by design
 
 Lambda retries a failed invocation on its own, and every source in front of it
@@ -701,7 +734,7 @@ in-flight (409) paths.
 The core is small on purpose. Most of the value is at the edges, and that's where help is most useful:
 
 - **A store for your database** — MySQL, DynamoDB, MongoDB, Redis, Spanner, D1. The contract is six methods, and [`justonce.conformance`](src/justonce/conformance.py) is an executable version of it. If your store passes the suite, it's correct by this project's definition.
-- **A framework integration** — Airflow, Django views, or anything else with its own redelivery story. Celery, Dramatiq, Flask, ASGI and AWS Lambda are done.
+- **A framework integration** — Airflow, Django views, or anything else with its own redelivery story. Celery, Dramatiq, RQ, Flask, ASGI and AWS Lambda are done.
 - **A provider adapter** — map `justonce` keys onto Stripe, Adyen, Razorpay, PayPal native idempotency, so both sides agree on identity.
 
 Adding a store is genuinely one file plus one conformance class. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [good first issues](https://github.com/abhisheksharma2411/justonce/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).

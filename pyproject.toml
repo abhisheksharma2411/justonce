@@ -38,6 +38,7 @@ flask = ["flask>=2.2"]
 sqlalchemy = ["sqlalchemy>=2.0"]
 celery = ["celery>=5.3"]
 dramatiq = ["dramatiq>=1.15"]
+rq = ["rq>=2.0"]
 redis = ["redis>=5.0"]
 examples = ["fastapi>=0.115", "uvicorn>=0.30"]
 dev = [
@@ -48,6 +49,7 @@ dev = [
     "sqlalchemy>=2.0",
     "celery>=5.3",
     "dramatiq>=1.15",
+    "rq>=2.0",
     # Redis 5.0 is where scripts began replicating by effect, which is what
     # lets the claim script read TIME before it writes.
     "redis>=5.0",
