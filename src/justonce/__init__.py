@@ -22,6 +22,7 @@ from .asyncio import (
     configure_async,
 )
 from .codecs import JsonResponseCodec, ResponseCodec
+from .context import current_key
 from .core import (
     DEFAULT_RETENTION_SECONDS,
     DEFAULT_TTL_SECONDS,
@@ -86,6 +87,7 @@ __all__ = [
     "async_idempotent",
     "configure",
     "configure_async",
+    "current_key",
     "fingerprint",
     "get_default",
     "idempotent",

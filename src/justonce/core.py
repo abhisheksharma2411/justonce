@@ -22,6 +22,7 @@ from dataclasses import replace
 from typing import Any, Callable, TypeVar, cast
 
 from .codecs import ResponseCodec
+from .context import call_with_key
 from .errors import (
     InFlightTimeout,
     KeyReuseError,
@@ -179,7 +180,7 @@ class Idempotent:
             if not unguarded_run_allowed(exc, self.on_store_unavailable):
                 raise
             emit(self.hooks, "ran_unguarded", key)
-            return self._run_unguarded(effect)
+            return self._run_unguarded(lambda: call_with_key(stored, effect))
 
         if claim.lost:
             emit(self.hooks, "claim_conflict", key)
@@ -187,7 +188,7 @@ class Idempotent:
 
         started = time.monotonic()
         try:
-            value = effect()
+            value = call_with_key(stored, effect)
         except BaseException:
             # The effect may or may not have applied. `retry_on_failure` says
             # which risk the caller prefers: a possible duplicate on retry, or
