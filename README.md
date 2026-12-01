@@ -253,6 +253,49 @@ for record in engine.unresolved():
 
 Alert on the **age** of the oldest unresolved record, not the count. A stuck reconciliation is invisible in a count that stays flat.
 
+### Stripe: the duplicate that was already sent
+
+The ledger stops a duplicate before it is sent. It can't stop one that already
+went out: the charge reaches Stripe, your side times out, the claim is released,
+and the retry charges again. stripe-python sends an `Idempotency-Key` on every
+POST, but it makes a new one per call, so it covers the SDK's own retries and
+not yours. Forward the justonce key instead and the retry carries the same one:
+
+```python
+from justonce.providers.stripe import StripeReconciler, idempotency_key, metadata
+
+@justonce.idempotent(key=lambda order: operation_key("charge", order.id))
+def charge(order):
+    intent = client.v1.payment_intents.create(
+        params={"amount": order.total, "currency": "usd", "confirm": True,
+                "metadata": metadata()},
+        options={"idempotency_key": idempotency_key()},
+    )
+    return {"id": intent.id, "status": intent.status}
+```
+
+Both read `justonce.current_key()`, the key of the effect running now, with the
+engine's namespace included so two tenants on one Stripe account never share a
+key. A key over Stripe's 255-character limit is sent as a SHA-256 digest of it,
+never truncated.
+
+**Stripe keeps idempotency keys for 24 hours; justonce keeps records for 30
+days.** Inside a day a retry is deduplicated on both sides. After that, a key
+still `UNKNOWN` here is one Stripe has forgotten, and releasing it lets a retry
+charge again. So resolve `UNKNOWN` within the day, from what Stripe says:
+
+```python
+plan = engine.plan_reconciliation(
+    StripeReconciler(client.v1.payment_intents, namespace=engine.namespace))
+engine.apply_reconciliation(plan)
+```
+
+It finds the payment by the `metadata` tag, which Stripe keeps as long as the
+payment. One `succeeded` or `requires_capture` intent completes the record. Not
+found stays `UNRESOLVED` rather than released, because Stripe's search can lag
+writes by up to an hour. Two intents for one key is an `ERROR` step with both
+ids, since the duplicate has already happened.
+
 ### What gets stored, and how to encrypt it
 
 **Say this part out loud, because the library used to not.** `complete()` stores
@@ -735,7 +778,7 @@ The core is small on purpose. Most of the value is at the edges, and that's wher
 
 - **A store for your database** — MySQL, DynamoDB, MongoDB, Redis, Spanner, D1. The contract is six methods, and [`justonce.conformance`](src/justonce/conformance.py) is an executable version of it. If your store passes the suite, it's correct by this project's definition.
 - **A framework integration** — Airflow, Django views, or anything else with its own redelivery story. Celery, Dramatiq, RQ, Flask, ASGI and AWS Lambda are done.
-- **A provider adapter** — map `justonce` keys onto Stripe, Adyen, Razorpay, PayPal native idempotency, so both sides agree on identity.
+- **A provider adapter** — map `justonce` keys onto Adyen, Razorpay, PayPal native idempotency, so both sides agree on identity. [Stripe](src/justonce/providers/stripe.py) is done and is the pattern to copy.
 
 Adding a store is genuinely one file plus one conformance class. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [good first issues](https://github.com/abhisheksharma2411/justonce/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 

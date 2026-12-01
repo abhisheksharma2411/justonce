@@ -27,6 +27,7 @@ from dataclasses import replace
 from typing import Any, Callable, Protocol, TypeVar, cast, runtime_checkable
 
 from .codecs import ResponseCodec
+from .context import await_with_key
 from .core import DEFAULT_RETENTION_SECONDS, DEFAULT_TTL_SECONDS
 from .errors import InFlightTimeout, KeyReuseError, ResponseDecodeError
 from .hooks import Hooks, emit
@@ -191,7 +192,12 @@ class AsyncIdempotent:
             if not unguarded_run_allowed(exc, self.on_store_unavailable):
                 raise
             emit(self.hooks, "ran_unguarded", key)
-            return Result(value=await effect(), executed=True, record=None, guarded=False)
+            return Result(
+                value=await await_with_key(stored, effect),
+                executed=True,
+                record=None,
+                guarded=False,
+            )
 
         if claim.lost:
             emit(self.hooks, "claim_conflict", key)
@@ -199,7 +205,7 @@ class AsyncIdempotent:
 
         started = time.monotonic()
         try:
-            value = await effect()
+            value = await await_with_key(stored, effect)
         except BaseException:
             # Includes asyncio.CancelledError: a cancelled effect may have
             # already applied, so the caller's retry_on_failure choice governs

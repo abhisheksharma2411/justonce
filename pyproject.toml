@@ -50,6 +50,9 @@ dev = [
     "celery>=5.3",
     "dramatiq>=1.15",
     "rq>=2.0",
+    # Tests only: the Stripe adapter imports nothing from it, but the tests
+    # drive the real SDK so the header and form encoding are what Stripe gets.
+    "stripe>=8",
     # Redis 5.0 is where scripts began replicating by effect, which is what
     # lets the claim script read TIME before it writes.
     "redis>=5.0",
