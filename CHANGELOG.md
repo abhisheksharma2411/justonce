@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **On MySQL, `SQLAlchemyStore` treated keys that differ in case or accents as
+  one key.** The key column was a `VARCHAR`, so it compared under the table's
+  collation, and MySQL's default (`utf8mb4_0900_ai_ci`) is case- and
+  accent-insensitive. `charge:v1:Order-1` and `charge:v1:order-1` hit the same
+  primary key: the second intent was replayed the first one's response, or
+  refused as key reuse, and its effect never ran. Reproduced against MySQL 8.4.
+  The column is now `VARBINARY(764)`, which compares bytes.
+
+  `CREATE TABLE IF NOT EXISTS` does not change an existing table, so the store
+  now refuses to start on one whose key column has a collation, naming the
+  statement that converts it:
+  ``ALTER TABLE justonce_keys MODIFY `key` VARBINARY(764) NOT NULL``.
+
+  The conformance suite gains `test_keys_are_compared_exactly`, and CI now runs
+  the SQLAlchemy MySQL dialect against MySQL 8.4; it was previously skipped
+  everywhere. `DjangoStore`'s MySQL DDL has the same `VARCHAR` key and is still
+  untested on MySQL ([#41]).
+
 - **Clock skew between hosts could let two of them run the same effect.** A
   claim's `expires_at` was written from the claiming host's wall clock and the
   reclaim path compared it against the reading host's. With a fifteen-minute
@@ -305,6 +323,7 @@ conformance suite.
 [#10]: https://github.com/abhisheksharma2411/justonce/issues/10
 [#52]: https://github.com/abhisheksharma2411/justonce/issues/52
 [#4]: https://github.com/abhisheksharma2411/justonce/issues/4
+[#41]: https://github.com/abhisheksharma2411/justonce/issues/41
 [Unreleased]: https://github.com/abhisheksharma2411/justonce/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/abhisheksharma2411/justonce/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/abhisheksharma2411/justonce/releases/tag/v0.1.0
