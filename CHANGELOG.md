@@ -41,6 +41,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`MongoStore`** — the claim on MongoDB 4.2+ ([#4]), with the ledger query.
+  One `findOneAndUpdate` with an update pipeline creates, reclaims or refuses
+  the claim in a single atomic write, timestamped with the server's `$$NOW`.
+  Writes and reads use majority concern regardless of the client, because a
+  claim acknowledged by a primary that then fails over can be rolled back and
+  won a second time. Comparisons require a numeric `expires_at`, since MongoDB
+  orders a missing field below every number and `sweep()` would otherwise
+  delete records kept without retention.
+
+- The conformance suite now checks that a terminal record past its retention
+  window still answers a repeat until it is swept, rather than being reclaimed
+  as an expired lease.
+
 - **`justonce.integrations.django.idempotent_view`** — deduplicate a Django
   view, sync or async, by its `Idempotency-Key` header. The default key is
   scoped to the signed-in user, so two users who pick the same key never share
@@ -268,6 +281,7 @@ conformance suite.
 [#63]: https://github.com/abhisheksharma2411/justonce/pull/63
 [#10]: https://github.com/abhisheksharma2411/justonce/issues/10
 [#52]: https://github.com/abhisheksharma2411/justonce/issues/52
+[#4]: https://github.com/abhisheksharma2411/justonce/issues/4
 [Unreleased]: https://github.com/abhisheksharma2411/justonce/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/abhisheksharma2411/justonce/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/abhisheksharma2411/justonce/releases/tag/v0.1.0

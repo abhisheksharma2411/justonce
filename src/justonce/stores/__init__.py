@@ -6,8 +6,9 @@ any SQL backend SQLAlchemy supports and an audited claim exists for, and is the
 one to pick when the application already owns an `Engine`. `RedisStore` suits a
 deployment that already runs Redis and would rather not put the claim on its
 primary database; it holds the whole `Store` contract but not the ledger query,
-and its docstring says why. `MemoryStore` is for tests, and its docstring says
-why it is not for anything else.
+and its docstring says why. `MongoStore` puts the claim on a MongoDB replica set
+the application already runs, ledger query included. `MemoryStore` is for
+tests, and its docstring says why it is not for anything else.
 
 Adding a backend is the most useful contribution to this project, and the
 contract is small — see `justonce.stores.base.Store` and prove it with
@@ -21,6 +22,7 @@ from .sqlite import SqliteStore
 __all__ = [
     "Claim",
     "MemoryStore",
+    "MongoStore",
     "PostgresStore",
     "Record",
     "RedisStore",
@@ -42,6 +44,10 @@ def __getattr__(name: str) -> object:  # pragma: no cover - import shim
         from .sqlalchemy_store import SQLAlchemyStore
 
         return SQLAlchemyStore
+    if name == "MongoStore":
+        from .mongo_store import MongoStore
+
+        return MongoStore
     if name == "RedisStore":
         from .redis_store import RedisStore
 

@@ -40,6 +40,7 @@ celery = ["celery>=5.3"]
 dramatiq = ["dramatiq>=1.15"]
 rq = ["rq>=2.0"]
 redis = ["redis>=5.0"]
+mongo = ["pymongo>=4.6"]
 examples = ["fastapi>=0.115", "uvicorn>=0.30"]
 dev = [
     "django>=4.2",
@@ -56,6 +57,7 @@ dev = [
     # Redis 5.0 is where scripts began replicating by effect, which is what
     # lets the claim script read TIME before it writes.
     "redis>=5.0",
+    "pymongo>=4.6",
     # The SDK, not just the API: the tracing tests assert against real spans,
     # because OpenTelemetry's own rules (attribute types, a span ended twice,
     # a start after an end) are what a mock would happily accept.
