@@ -13,6 +13,7 @@ import json
 import pytest
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from justonce.integrations.asgi import IdempotencyMiddleware
 from justonce.keys import operation_key
@@ -195,3 +196,213 @@ def test_content_type_survives_a_replay():
 def test_store_and_engine_are_mutually_exclusive():
     with pytest.raises(ValueError, match="exactly one"):
         IdempotencyMiddleware(FastAPI())
+
+
+# -- the key is scoped to the caller ------------------------------------------
+#
+# Every test asserts on who the handler ran for. The failure guarded against is
+# the second user receiving the first user's response without the handler
+# running for them at all.
+
+
+def build_with_auth(**options):
+    """Starlette's AuthenticationMiddleware outside, so it runs first.
+
+    `X-User: alice` authenticates as alice. No header is an unauthenticated
+    user, which Starlette still puts in `scope["user"]`.
+    """
+    from starlette.authentication import (
+        AuthCredentials,
+        AuthenticationBackend,
+        SimpleUser,
+    )
+    from starlette.middleware.authentication import AuthenticationMiddleware
+
+    class HeaderBackend(AuthenticationBackend):
+        async def authenticate(self, conn):
+            name = conn.headers.get("x-user")
+            if not name:
+                return None
+            return AuthCredentials(["authenticated"]), SimpleUser(name)
+
+    ran = []
+    api = FastAPI()
+
+    @api.post("/orders")
+    def order(request: Request):
+        who = request.user.display_name if request.user.is_authenticated else "anon"
+        ran.append(who)
+        return {"order": f"ord_{who}"}
+
+    options.setdefault("store", MemoryStore())
+    inner = IdempotencyMiddleware(api, **options)
+    return TestClient(AuthenticationMiddleware(inner, backend=HeaderBackend())), ran
+
+
+def order(client, user=None, key="1", **extra):
+    headers = {"Idempotency-Key": key, **extra}
+    if user is not None:
+        headers["X-User"] = user
+    return client.post("/orders", json={"sku": "A"}, headers=headers)
+
+
+def test_two_users_with_the_same_key_and_body_each_get_their_own():
+    client, ran = build_with_auth()
+
+    alice = order(client, "alice")
+    bob = order(client, "bob")
+
+    assert alice.json() == {"order": "ord_alice"}
+    # Unscoped, this was alice's order handed to bob, and bob's handler never ran.
+    assert bob.json() == {"order": "ord_bob"}
+    assert "idempotent-replay" not in bob.headers
+    assert ran == ["alice", "bob"]
+
+
+def test_the_same_user_repeating_a_key_still_gets_a_replay():
+    client, ran = build_with_auth()
+
+    order(client, "alice")
+    again = order(client, "alice")
+
+    assert again.headers["idempotent-replay"] == "true"
+    assert ran == ["alice"]
+
+
+def test_an_unauthenticated_user_is_scoped_as_anon():
+    store = MemoryStore()
+    client, ran = build_with_auth(store=store)
+
+    order(client)
+    again = order(client)
+
+    assert again.headers["idempotent-replay"] == "true"
+    assert ran == ["anon"]
+    assert store.lookup(operation_key("http-scoped", "anon", "POST", "/orders", "1")) is not None
+
+
+def test_without_a_user_in_scope_the_key_is_spelled_as_before():
+    # A retry that straddles the upgrade must find the record its first attempt
+    # wrote, so an app with no auth middleware keeps its keys.
+    store = MemoryStore()
+    client, _ = build(store=store)
+
+    post(client, key="k1")
+
+    assert store.lookup(operation_key("http", "POST", "/charge", "k1")) is not None
+
+
+def test_a_custom_scope_keeps_api_keys_apart():
+    def by_api_key(scope):
+        for name, value in scope["headers"]:
+            if name == b"x-api-key":
+                return f"key-{value.decode()}"
+        return None
+
+    client, ran = build_with_auth(user_scope=by_api_key)
+
+    order(client, key="1", **{"X-Api-Key": "a"})
+    other = order(client, key="1", **{"X-Api-Key": "b"})
+
+    assert "idempotent-replay" not in other.headers
+    assert ran == ["anon", "anon"]
+
+
+def test_an_unscoped_caller_cannot_spell_a_scoped_key():
+    # The scope function returns None for requests without an API key, and the
+    # client chooses the supplied key, ':' included. If a scoped key were the
+    # unscoped key with the scope as one more part, `key-a:1` sent without an
+    # API key would land on API key a's record for `1`.
+    def by_api_key(scope):
+        for name, value in scope["headers"]:
+            if name == b"x-api-key":
+                return f"key-{value.decode()}"
+        return None
+
+    client, ran = build_with_auth(user_scope=by_api_key)
+
+    order(client, key="1", **{"X-Api-Key": "a"})
+    probe = order(client, key="key-a:1")
+
+    assert "idempotent-replay" not in probe.headers
+    assert len(ran) == 2
+
+
+def test_user_scope_none_turns_scoping_off():
+    client, ran = build_with_auth(user_scope=None)
+
+    order(client, "alice")
+    bob = order(client, "bob")
+
+    assert bob.headers["idempotent-replay"] == "true"
+    assert ran == ["alice"]
+
+
+def test_a_four_argument_key_is_handed_the_scope():
+    store = MemoryStore()
+    seen = []
+
+    def key(method, path, scope, supplied):
+        seen.append(scope)
+        return operation_key("orders", scope, supplied)
+
+    client, _ = build_with_auth(store=store, key=key)
+    order(client, "alice")
+
+    assert seen == ["user:alice"]
+    assert store.lookup(operation_key("orders", "user:alice", "1")) is not None
+
+
+def test_a_three_argument_key_still_works_and_warns():
+    store = MemoryStore()
+    with pytest.warns(DeprecationWarning, match="scope"):
+        client, _ = build_with_auth(store=store, key=lambda m, p, supplied: f"legacy:{supplied}")
+
+    order(client, "alice")
+
+    assert store.lookup("legacy:1") is not None
+
+
+def test_a_key_taking_star_args_is_called_with_the_scope():
+    store = MemoryStore()
+    client, _ = build_with_auth(store=store, key=lambda *parts: "|".join(map(str, parts)))
+
+    order(client, "alice")
+
+    assert store.lookup("POST|/orders|user:alice|1") is not None
+
+
+def test_starlette_user_scope_prefers_identity_over_display_name():
+    from justonce.integrations.asgi import starlette_user_scope
+
+    class WithIdentity:
+        is_authenticated = True
+        identity = "u-42"
+        display_name = "Alice"
+
+    assert starlette_user_scope({"user": WithIdentity()}) == "user:u-42"
+    assert starlette_user_scope({}) is None
+
+
+def test_an_authenticated_user_without_an_identity_is_refused():
+    from justonce.integrations.asgi import starlette_user_scope
+
+    class Nameless:
+        is_authenticated = True
+        display_name = ""
+
+        @property
+        def identity(self):
+            raise NotImplementedError
+
+    # Falling back to "anon" would put every such user on one scope.
+    with pytest.raises(ValueError, match="identity"):
+        starlette_user_scope({"user": Nameless()})
+
+
+def test_a_key_whose_signature_cannot_be_read_is_called_with_the_scope():
+    from justonce.integrations._scoping import resolve_key
+
+    # `max` has no introspectable signature. It is taken as the documented
+    # four-argument shape rather than refused or wrapped.
+    assert resolve_key(max) is max

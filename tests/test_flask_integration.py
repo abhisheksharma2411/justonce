@@ -291,3 +291,171 @@ class TestWiring:
         # one endpoint called "wrapper" and the second registration raises.
         with app.test_request_context():
             assert flask.url_for("charge") == "/charges"
+
+
+class TestTheKeyIsScopedToTheCaller:
+    """Two users who pick the same key must not share a record (#90's follow-up).
+
+    Every test here asserts on who the view ran for, not only on the response:
+    the failure being guarded against is the second user receiving the first
+    user's response *without* the view running for them at all.
+    """
+
+    @staticmethod
+    def login_app(**options: Any) -> Any:
+        flask_login = pytest.importorskip("flask_login")
+
+        class User(flask_login.UserMixin):  # type: ignore[misc]
+            def __init__(self, user_id: str) -> None:
+                self.id = user_id
+
+        application = flask.Flask(__name__)
+        application.config["TESTING"] = True
+        application.secret_key = "test"
+        manager = flask_login.LoginManager(application)
+
+        @manager.request_loader
+        def load(req: Any) -> Any:
+            user_id = req.headers.get("X-User")
+            return User(user_id) if user_id else None
+
+        store = MemoryStore()
+        JustOnce(application, store=store, **options)
+        application.store = store  # type: ignore[attr-defined]
+        application.ran = []  # type: ignore[attr-defined]
+
+        @application.post("/orders")
+        @idempotent_view
+        def order() -> Any:
+            who = flask_login.current_user
+            owner = who.id if who.is_authenticated else "anon"
+            application.ran.append(owner)  # type: ignore[attr-defined]
+            return {"order": f"ord_{owner}"}, 201
+
+        return application
+
+    @staticmethod
+    def send(client: Any, user: str | None, key: str = "1", **extra: str) -> Any:
+        headers = {"Idempotency-Key": key, **extra}
+        if user is not None:
+            headers["X-User"] = user
+        return client.post("/orders", json={"sku": "A"}, headers=headers)
+
+    def test_two_users_with_the_same_key_and_body_each_get_their_own(self) -> None:
+        app = self.login_app()
+        client = app.test_client()
+
+        alice = self.send(client, "alice")
+        bob = self.send(client, "bob")
+
+        assert alice.get_json() == {"order": "ord_alice"}
+        # Unscoped, this was alice's order handed to bob, and bob's view never ran.
+        assert bob.get_json() == {"order": "ord_bob"}
+        assert REPLAY_HEADER not in bob.headers
+        assert app.ran == ["alice", "bob"]
+
+    def test_the_same_user_repeating_a_key_still_gets_a_replay(self) -> None:
+        app = self.login_app()
+        client = app.test_client()
+
+        self.send(client, "alice")
+        again = self.send(client, "alice")
+
+        assert again.headers[REPLAY_HEADER] == "true"
+        assert app.ran == ["alice"]
+
+    def test_anonymous_callers_share_the_anon_scope(self) -> None:
+        # Not a feature, a statement of the limit: with no user there is
+        # nothing to tell two anonymous callers apart by.
+        app = self.login_app()
+        client = app.test_client()
+
+        self.send(client, None)
+        again = self.send(client, None)
+
+        assert again.headers[REPLAY_HEADER] == "true"
+        assert (
+            app.store.lookup(operation_key("http-scoped", "anon", "POST", "/orders", "1"))
+            is not None
+        )
+
+    def test_without_flask_login_the_key_is_spelled_as_before(self, app: Any, client: Any) -> None:
+        # A retry that straddles the upgrade must find the record its first
+        # attempt wrote, so an app with no user to scope by keeps its keys.
+        client.post("/charges", json={"amount": 1}, headers={"Idempotency-Key": "k1"})
+        assert app.store.lookup(operation_key("http", "POST", "/charges", "k1")) is not None
+
+    def test_a_custom_scope_keeps_tenants_apart(self) -> None:
+        app = self.login_app(user_scope=lambda: f"tenant-{flask.request.headers['X-Tenant']}")
+        client = app.test_client()
+
+        self.send(client, None, **{"X-Tenant": "a"})
+        other = self.send(client, None, **{"X-Tenant": "b"})
+
+        assert REPLAY_HEADER not in other.headers
+        assert app.ran == ["anon", "anon"]
+
+    def test_an_unscoped_caller_cannot_spell_a_scoped_key(self) -> None:
+        # The scope function returns None for some requests (no tenant header).
+        # The supplied key is the client's to choose and may contain ':', so if
+        # scoped keys were the unscoped key with the scope added as one more
+        # part, an unscoped caller could send `tenant-a:1` and land on tenant
+        # a's record for key `1`.
+        app = self.login_app(
+            user_scope=lambda: (
+                f"tenant-{flask.request.headers['X-Tenant']}"
+                if "X-Tenant" in flask.request.headers
+                else None
+            )
+        )
+        client = app.test_client()
+
+        self.send(client, None, key="1", **{"X-Tenant": "a"})
+        probe = self.send(client, None, key="tenant-a:1")
+
+        assert REPLAY_HEADER not in probe.headers
+        assert len(app.ran) == 2
+
+    def test_user_scope_none_turns_scoping_off(self) -> None:
+        app = self.login_app(user_scope=None)
+        client = app.test_client()
+
+        self.send(client, "alice")
+        bob = self.send(client, "bob")
+
+        # Explicitly asked for, so the old shared behaviour comes back.
+        assert bob.headers[REPLAY_HEADER] == "true"
+        assert app.ran == ["alice"]
+
+    def test_a_four_argument_key_is_handed_the_scope(self) -> None:
+        seen = []
+
+        def key(method: str, path: str, scope: str | None, supplied: str) -> str:
+            seen.append(scope)
+            return operation_key("orders", scope, supplied)
+
+        app = self.login_app(key=key)
+        self.send(app.test_client(), "alice")
+
+        assert seen == ["user:alice"]
+        assert app.store.lookup(operation_key("orders", "user:alice", "1")) is not None
+
+    def test_a_three_argument_key_still_works_and_warns(self) -> None:
+        with pytest.warns(DeprecationWarning, match="scope"):
+            app = self.login_app(key=lambda method, path, supplied: f"legacy:{supplied}")
+
+        self.send(app.test_client(), "alice")
+        assert app.store.lookup("legacy:1") is not None
+
+    def test_an_authenticated_user_without_an_id_is_refused(self) -> None:
+        from justonce.integrations.flask import user_scope
+
+        class Nameless:
+            is_authenticated = True
+
+            def get_id(self) -> None:
+                return None
+
+        # Falling back to "anon" would put every such user on one scope.
+        with pytest.raises(ValueError, match="get_id"):
+            user_scope(Nameless())

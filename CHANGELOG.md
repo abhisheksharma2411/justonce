@@ -41,6 +41,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The Flask and ASGI integrations scope the key to the caller**, as the
+  Django one does. Clients choose idempotency keys, and two users who sent the
+  same key with the same body to the same route shared one record: the second
+  was handed the first one's response and their own request never ran. The
+  Flask default reads Flask-Login's `current_user` when the app has a login
+  manager; the ASGI default reads `scope["user"]` as Starlette's
+  `AuthenticationMiddleware` sets it. Both take `user_scope=` for anything
+  else (a tenant, an API key's owner), and `user_scope=None` turns scoping off.
+
+  `key=` now receives `(method, path, scope, supplied)`. A three-argument key
+  still works, is called without the scope, and raises a `DeprecationWarning`
+  at construction.
+
+  Scoped keys are spelled `http-scoped:v1:<scope>:<method>:<path>:<key>`, not
+  the unscoped key with one more part, because the supplied key may contain
+  `:`. Where the scope is unknown for some requests, an unscoped caller could
+  otherwise send `tenant-a:1` and produce tenant a's key for `1`.
+
+  **Upgrading:** with no user to scope by, keys are spelled as before. Apps
+  using Flask-Login, or Starlette authentication inside the middleware, get new
+  keys, so a retry that straddles the deploy runs once more rather than
+  replaying.
+
 - **`MongoStore`** — the claim on MongoDB 4.2+ ([#4]), with the ledger query.
   One `findOneAndUpdate` with an update pipeline creates, reclaims or refuses
   the claim in a single atomic write, timestamped with the server's `$$NOW`.

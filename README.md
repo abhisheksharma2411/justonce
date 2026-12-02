@@ -642,6 +642,45 @@ commits or rolls back with the view; read
 [the transaction trap](#django-the-transaction-trap) before relying on that for
 an external call.
 
+## Flask and ASGI: the same key from two users
+
+```python
+from justonce.integrations.flask import JustOnce, idempotent_view
+
+JustOnce(app, store=store)            # Flask: decorate views with @idempotent_view
+
+from justonce.integrations.asgi import IdempotencyMiddleware
+
+app.add_middleware(IdempotencyMiddleware, store=store)   # FastAPI, Starlette, Litestar
+```
+
+Clients choose idempotency keys, so two users can send the same one. Both
+integrations put the caller into the key, so the second user's request runs
+for them instead of being answered with the first user's response:
+
+- **Flask** reads Flask-Login's `current_user` when the app has a login
+  manager: `user:<get_id()>`, or `anon`.
+- **ASGI** reads `scope["user"]`, which Starlette's `AuthenticationMiddleware`
+  sets. It has to run first, so add `IdempotencyMiddleware` *before* it: the
+  middleware added last runs first.
+
+Where neither applies there is no user to read and the key is unscoped. A
+FastAPI app that authenticates in a dependency is the common case. Say who the
+caller is with `user_scope=`:
+
+```python
+def api_key_owner(scope):                       # ASGI: given the ASGI scope
+    key = dict(scope["headers"]).get(b"x-api-key")
+    return f"account-{accounts.owner_of(key)}" if key else None
+
+app.add_middleware(IdempotencyMiddleware, store=store, user_scope=api_key_owner)
+
+JustOnce(app, store=store, user_scope=lambda: f"tenant-{g.tenant_id}")   # Flask
+```
+
+`key=` receives `(method, path, scope, supplied)` if you build the key
+yourself.
+
 ## Celery: tasks that are delivered more than once
 
 A Celery task is delivered at least once by design. With `acks_late` — which is
