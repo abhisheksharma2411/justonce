@@ -23,6 +23,15 @@ statement that *this* endpoint is not safe to run twice. So a missing header is
 a `400` by default, and `require=False` is available for the migration case
 where clients have not started sending one yet.
 
+**The key is scoped to the signed-in user.** Clients pick idempotency keys,
+and two clients can pick the same one. Without a scope, two users who both send
+``Idempotency-Key: 1`` with the same body to the same endpoint share one
+record, and the second is handed the first one's response. With Flask-Login
+installed on the app, the default key includes ``user:<get_id()>``, or ``anon``
+for an anonymous user. Without it there is no user to read, and the key is
+unscoped as it was before; pass ``user_scope=`` to scope by whatever identifies
+a caller in your application, such as a tenant or an API key's owner.
+
 **The module is named `flask` and imports Flask.** Python 3 resolves `import
 flask` absolutely, so this is the real package, not itself.
 """
@@ -38,12 +47,19 @@ from flask import current_app, request
 
 from ..core import Idempotent
 from ..errors import KeyReuseError, OperationInFlightError
-from ..keys import operation_key
+from ._scoping import resolve_key
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..stores.base import Store
 
-__all__ = ["EXTENSION_KEY", "REPLAY_HEADER", "JustOnce", "idempotent_view"]
+__all__ = [
+    "EXTENSION_KEY",
+    "REPLAY_HEADER",
+    "JustOnce",
+    "flask_login_scope",
+    "idempotent_view",
+    "user_scope",
+]
 
 #: Where the extension stores itself, following Flask's convention.
 EXTENSION_KEY = "justonce"
@@ -67,6 +83,39 @@ class _Uncacheable(Exception):
         self.response = response
 
 
+def user_scope(user: Any) -> str:
+    """``user:<id>`` for an authenticated Flask-Login user, ``anon`` otherwise.
+
+    Raises:
+        ValueError: if the user is authenticated but ``get_id()`` returns
+            nothing. Falling back to ``anon`` would put every such user on one
+            shared scope, which is the leak the scope exists to close.
+    """
+    if user is None or not getattr(user, "is_authenticated", False):
+        return "anon"
+    identity = user.get_id()
+    if identity is None or identity == "":
+        raise ValueError(
+            "an authenticated user's get_id() returned nothing, so its requests "
+            "cannot be told apart from another user's; pass user_scope= to JustOnce"
+        )
+    return f"user:{identity}"
+
+
+def flask_login_scope() -> str | None:
+    """The default ``user_scope``: Flask-Login's ``current_user``, if the app uses it.
+
+    ``None`` when the app has no ``login_manager``, which leaves the key
+    unscoped. Flask-Login is imported here rather than at the top of the module
+    because most Flask applications do not install it.
+    """
+    if getattr(current_app, "login_manager", None) is None:
+        return None
+    from flask_login import current_user
+
+    return user_scope(current_user)
+
+
 class JustOnce:
     """Flask extension holding one engine for the application.
 
@@ -79,9 +128,15 @@ class JustOnce:
         require: whether a decorated view *must* receive the header.
         cacheable: given the status code, whether the response may be recorded.
         store_headers: response headers recorded and replayed, lowercase.
-        key: builds the key from `(method, path, header_value)`. The default
-            scopes by endpoint, so one key reused against two routes is two
-            operations rather than a replay of the first.
+        user_scope: called inside the request, returns who the caller is
+            (``"user:42"``, ``"tenant-7"``) or ``None`` when that is not known.
+            Defaults to `flask_login_scope`. ``None`` turns scoping off.
+        key: builds the key from `(method, path, scope, header_value)`, where
+            ``scope`` is what `user_scope` returned. The default scopes by
+            endpoint and by caller, so one key reused against two routes, or by
+            two users, is two operations rather than a replay of the first. A
+            three-argument key from before ``scope`` existed is still accepted,
+            and is called without it.
     """
 
     def __init__(
@@ -94,7 +149,8 @@ class JustOnce:
         require: bool = True,
         cacheable: Callable[[int], bool] = lambda status: status < 500,
         store_headers: Iterable[str] = ("content-type",),
-        key: Callable[[str, str, str], str] | None = None,
+        user_scope: Callable[[], str | None] | None = flask_login_scope,
+        key: Callable[..., str] | None = None,
     ) -> None:
         if (store is None) == (engine is None):
             raise ValueError("pass exactly one of store= or engine=")
@@ -103,7 +159,8 @@ class JustOnce:
         self.require = require
         self.cacheable = cacheable
         self.store_headers = {name.lower() for name in store_headers}
-        self.key = key or _default_key
+        self.user_scope = user_scope
+        self.key = resolve_key(key)
         if app is not None:
             self.init_app(app)
 
@@ -138,7 +195,8 @@ def idempotent_view(view: Callable[..., Any]) -> Callable[..., Any]:
                 return _problem(400, f"{extension.header} header is required")
             return view(*args, **kwargs)
 
-        key = extension.key(request.method.upper(), request.path, supplied)
+        scope = extension.user_scope() if extension.user_scope is not None else None
+        key = extension.key(request.method.upper(), request.path, scope, supplied)
         # The live response goes back exactly as the view wrote it, headers and
         # all. Only the copy bound for the ledger is filtered, because a
         # decorator that strips a `Set-Cookie` from a first, non-replayed
@@ -172,10 +230,6 @@ def idempotent_view(view: Callable[..., Any]) -> Callable[..., Any]:
         return _replayed(result.value)
 
     return wrapper
-
-
-def _default_key(method: str, path: str, supplied: str) -> str:
-    return operation_key("http", method, path, supplied)
 
 
 def _payload() -> Any:

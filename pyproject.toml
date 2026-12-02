@@ -46,6 +46,9 @@ dev = [
     "django>=4.2",
     "fastapi>=0.115",
     "flask>=2.2",
+    # Tests only: the Flask integration reads Flask-Login's current_user when
+    # the app has a login manager, and the tests drive the real extension.
+    "flask-login>=0.6.3",
     "httpx>=0.27",
     "sqlalchemy>=2.0",
     "celery>=5.3",
@@ -95,7 +98,7 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [[tool.mypy.overrides]]
-module = ["django.*", "celery.*"]
+module = ["django.*", "celery.*", "flask_login.*"]
 ignore_missing_imports = true
 
 [tool.mypy]

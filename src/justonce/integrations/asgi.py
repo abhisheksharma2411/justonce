@@ -24,6 +24,18 @@ recording it, so the retry the client is about to send actually runs. Caching a
 500 for the retention window would turn one bad minute into a key that can
 never succeed — the opposite of what an idempotency key is for.
 
+**The key is scoped to the caller, when the caller is known.** Clients pick
+idempotency keys, and two clients can pick the same one. Without a scope, two
+users who both send ``Idempotency-Key: 1`` with the same body to the same route
+share a record, and the second is handed the first one's response. The default
+`starlette_user_scope` reads ``scope["user"]``, which Starlette's
+`AuthenticationMiddleware` sets, so that middleware must run *before* this one:
+in Starlette and FastAPI, call ``add_middleware(IdempotencyMiddleware, ...)``
+first, since the middleware added last runs first. With no ``scope["user"]``
+the key is unscoped, as before. FastAPI applications that authenticate in a
+dependency have no user at this layer; pass ``user_scope=`` to derive one from
+the request, for example from an API key.
+
 Two limits worth knowing before you mount this:
 
 * The response body is **buffered** to be stored, so a streaming or
@@ -45,13 +57,13 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..asyncio import AsyncIdempotent
 from ..errors import KeyReuseError, OperationInFlightError
-from ..keys import operation_key
+from ._scoping import resolve_key
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..asyncio import AsyncStore
     from ..stores.base import Store
 
-__all__ = ["DEFAULT_METHODS", "IdempotencyMiddleware"]
+__all__ = ["DEFAULT_METHODS", "IdempotencyMiddleware", "starlette_user_scope"]
 
 #: Methods handled unless you say otherwise. GET and HEAD are absent because a
 #: safe request has nothing to deduplicate, and buffering their responses would
@@ -59,6 +71,37 @@ __all__ = ["DEFAULT_METHODS", "IdempotencyMiddleware"]
 DEFAULT_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 
 REPLAY_HEADER = b"idempotent-replay"
+
+
+def starlette_user_scope(scope: dict[str, Any]) -> str | None:
+    """The default ``user_scope``: Starlette's ``scope["user"]``, if it is set.
+
+    ``user:<identity>`` for an authenticated user, ``anon`` for an
+    unauthenticated one, and ``None`` when nothing set ``scope["user"]``,
+    which leaves the key unscoped. Starlette's own `SimpleUser` does not
+    implement ``identity``; its ``display_name`` is the username, and is used
+    in that case.
+
+    Raises:
+        ValueError: if the user is authenticated but has neither. Falling back
+            to ``anon`` would put every such user on one shared scope.
+    """
+    user = scope.get("user")
+    if user is None:
+        return None
+    if not getattr(user, "is_authenticated", False):
+        return "anon"
+    try:
+        identity = user.identity
+    except (AttributeError, NotImplementedError):
+        identity = getattr(user, "display_name", None)
+    if identity is None or identity == "":
+        raise ValueError(
+            "an authenticated user has no identity or display_name, so its requests "
+            "cannot be told apart from another user's; pass user_scope= to "
+            "IdempotencyMiddleware"
+        )
+    return f"user:{identity}"
 
 
 class _Uncacheable(Exception):
@@ -94,9 +137,15 @@ class IdempotencyMiddleware:
         should_handle: extra predicate on the ASGI scope, for scoping by path.
         cacheable: given the status code, whether this response may be recorded.
         store_headers: response headers kept and replayed, lowercase.
-        key: builds the idempotency key from `(method, path, header_value)`.
-            The default scopes by endpoint, so one key reused against two routes
-            is two independent operations rather than a replay of the first.
+        user_scope: given the ASGI scope, returns who the caller is
+            (``"user:42"``, ``"tenant-7"``) or ``None`` when that is not known.
+            Defaults to `starlette_user_scope`. ``None`` turns scoping off.
+        key: builds the idempotency key from
+            `(method, path, user_scope, header_value)`. The default scopes by
+            endpoint and by caller, so one key reused against two routes, or by
+            two users, is two independent operations rather than a replay of
+            the first. A three-argument key from before the scope existed is
+            still accepted, and is called without it.
     """
 
     def __init__(
@@ -111,7 +160,8 @@ class IdempotencyMiddleware:
         should_handle: Callable[[dict[str, Any]], bool] | None = None,
         cacheable: Callable[[int], bool] = lambda status: status < 500,
         store_headers: Iterable[str] = ("content-type",),
-        key: Callable[[str, str, str], str] | None = None,
+        user_scope: Callable[[dict[str, Any]], str | None] | None = starlette_user_scope,
+        key: Callable[..., str] | None = None,
     ) -> None:
         if (store is None) == (engine is None):
             raise ValueError("pass exactly one of store= or engine=")
@@ -127,7 +177,8 @@ class IdempotencyMiddleware:
         self.should_handle = should_handle
         self.cacheable = cacheable
         self.store_headers = {name.lower().encode("latin-1") for name in store_headers}
-        self.key = key if key is not None else _default_key
+        self.user_scope = user_scope
+        self.key = resolve_key(key)
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http" or scope.get("method", "").upper() not in self.methods:
@@ -146,7 +197,8 @@ class IdempotencyMiddleware:
             return
 
         body = await _read_body(receive)
-        key = self.key(scope.get("method", ""), scope.get("path", ""), supplied)
+        caller = self.user_scope(scope) if self.user_scope is not None else None
+        key = self.key(scope.get("method", "").upper(), scope.get("path", ""), caller, supplied)
         # The body is fingerprinted, never stored: this is what catches the same
         # key arriving for a different request, and `fingerprint` hashes it.
         payload = {"method": scope.get("method"), "path": scope.get("path"), "body": _text(body)}
@@ -184,10 +236,6 @@ class IdempotencyMiddleware:
         response = dict(result.value)
         response["headers"] = [*response.get("headers", []), (REPLAY_HEADER, b"true")]
         await _send(send, response)
-
-
-def _default_key(method: str, path: str, supplied: str) -> str:
-    return operation_key("http", method.upper(), path, supplied)
 
 
 def _header(scope: dict[str, Any], name: bytes) -> str | None:
