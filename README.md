@@ -586,6 +586,46 @@ Temporal, Restate, DBOS and friends solve a broader problem, and solve it well �
 
 Use justonce when you want *one dangerous call* made safe this afternoon. Use a workflow engine when you need orchestration, timers, and long-running state.
 
+## Django views: the POST a client sends twice
+
+```python
+from django.views.decorators.http import require_POST
+from justonce.integrations.django import idempotent_view
+
+@require_POST
+@idempotent_view
+def create_charge(request):
+    charge = payments.charge(request.POST["order"])
+    return JsonResponse({"id": charge.id}, status=201)
+```
+
+A repeat with the same `Idempotency-Key` never reaches the view and gets the
+recorded response with `Idempotent-Replay: true`. The engine is the one
+`justonce.configure` set, looked up per request, so configuring it in
+`AppConfig.ready()` works; `async def` views use `configure_async`'s.
+`method_decorator(idempotent_view, name="post")` covers class-based views.
+
+**The key is scoped to the signed-in user.** Clients choose keys, and two
+users who both send `Idempotency-Key: 1` with the same body would otherwise
+share a record, so the second is handed the first one's receipt. The default
+key includes the user's primary key (`anon` without one); pass `key=` to scope
+by tenant instead.
+
+Three Django details are handled rather than left to break: a
+`TemplateResponse` is rendered before it is recorded (Django renders it after
+the view returns, too late); a multipart body that `CsrfViewMiddleware` has
+already parsed is fingerprinted from the parsed form and each file's bytes,
+because `request.body` raises by then; and a `StreamingHttpResponse` or
+`FileResponse` is passed through unrecorded with the claim released. As with
+Flask, a missing header is a `400` unless `require=False`, a `5xx` is not
+recorded, and only `store_headers` (`content-type` by default) are kept, so a
+cookie the view sets is never replayed to the next caller.
+
+Under `ATOMIC_REQUESTS` with a `DjangoStore` on the same alias, the claim
+commits or rolls back with the view; read
+[the transaction trap](#django-the-transaction-trap) before relying on that for
+an external call.
+
 ## Celery: tasks that are delivered more than once
 
 A Celery task is delivered at least once by design. With `acks_late` — which is
@@ -777,7 +817,7 @@ in-flight (409) paths.
 The core is small on purpose. Most of the value is at the edges, and that's where help is most useful:
 
 - **A store for your database** — MySQL, DynamoDB, MongoDB, Redis, Spanner, D1. The contract is six methods, and [`justonce.conformance`](src/justonce/conformance.py) is an executable version of it. If your store passes the suite, it's correct by this project's definition.
-- **A framework integration** — Airflow, Django views, or anything else with its own redelivery story. Celery, Dramatiq, RQ, Flask, ASGI and AWS Lambda are done.
+- **A framework integration** — Airflow, or anything else with its own redelivery story. Celery, Dramatiq, RQ, Flask, Django views, ASGI and AWS Lambda are done.
 - **A provider adapter** — map `justonce` keys onto Adyen, Razorpay, PayPal native idempotency, so both sides agree on identity. [Stripe](src/justonce/providers/stripe.py) is done and is the pattern to copy.
 
 Adding a store is genuinely one file plus one conformance class. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [good first issues](https://github.com/abhisheksharma2411/justonce/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).

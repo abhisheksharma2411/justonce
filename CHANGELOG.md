@@ -41,6 +41,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`justonce.integrations.django.idempotent_view`** — deduplicate a Django
+  view, sync or async, by its `Idempotency-Key` header. The default key is
+  scoped to the signed-in user, so two users who pick the same key never share
+  a record or see each other's response. `TemplateResponse` is rendered before
+  it is recorded, a multipart body already parsed by `CsrfViewMiddleware` is
+  fingerprinted from the parsed form and file bytes, and streaming responses
+  are passed through with the claim released.
+
 - **`LoggingHooks`** — answer "did this key dedupe?" from the log stream rather
   than by querying the store ([#52]). It implements the existing `Hooks`
   interface instead of adding a second event path, so logs and metrics see the
