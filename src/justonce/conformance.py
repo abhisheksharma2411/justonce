@@ -517,6 +517,29 @@ class StoreConformanceTests:
         assert store.claim("a", "h", TTL).won
         assert store.claim("b", "h", TTL).won, "claiming one key blocked another"
 
+    def test_keys_are_compared_exactly(self) -> None:
+        """Two keys are the same key only if they are the same string.
+
+        A store whose key column compares case-insensitively, ignores accents
+        or pads with spaces turns two distinct intents into one: the second is
+        read as a replay of the first, and its effect never runs. MySQL's
+        default collation (`utf8mb4_0900_ai_ci`) does the first two, and older
+        `PAD SPACE` collations do the third. Each pair here must be two claims,
+        and each lookup must return the key exactly as it was written.
+        """
+        store = self.make_store()
+        for first, second in (
+            ("charge:v1:Order-1", "charge:v1:order-1"),
+            ("charge:v1:caf\u00e9", "charge:v1:cafe"),
+            ("charge:v1:k", "charge:v1:k "),
+        ):
+            assert store.claim(first, "h", TTL).won
+            assert store.claim(second, "h", TTL).won, (
+                f"{second!r} was treated as {first!r}; the key column does not compare exactly"
+            )
+            assert _found(store.lookup(second)).key == second
+            assert _found(store.lookup(first)).key == first
+
 
 def response_roundtrips(store: Store, value: Any) -> bool:
     """Helper for stores with unusual serialisation."""

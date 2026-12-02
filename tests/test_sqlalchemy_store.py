@@ -94,6 +94,66 @@ class TestMySQLDialectConformance(StoreConformanceTests):
         return SQLAlchemyStore(engine)
 
 
+@pytest.mark.skipif(
+    not os.environ.get("JUSTONCE_TEST_MYSQL_URL"),
+    reason="set JUSTONCE_TEST_MYSQL_URL to run the MySQL dialect",
+)
+class TestMySQLKeyColumn:
+    """A table from before the key column became `VARBINARY` is refused.
+
+    `CREATE TABLE IF NOT EXISTS` leaves an existing table alone, so the DDL fix
+    does not reach a deployment that already has one, and that table's
+    `VARCHAR` key compares under a collation. These build the old table by hand
+    and check the store will not run on it until it is converted.
+    """
+
+    @staticmethod
+    def engine_with_key_column(definition: str):
+        engine = create_engine(os.environ["JUSTONCE_TEST_MYSQL_URL"], future=True)
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE IF EXISTS justonce_keys"))
+            conn.execute(
+                text(
+                    f"CREATE TABLE justonce_keys (`key` {definition} PRIMARY KEY, "
+                    "state VARCHAR(16) NOT NULL, request_hash VARCHAR(128) NOT NULL, "
+                    "response JSON, attempts INTEGER NOT NULL DEFAULT 1, "
+                    "created_at DOUBLE NOT NULL, updated_at DOUBLE NOT NULL, expires_at DOUBLE)"
+                )
+            )
+        return engine
+
+    def test_the_old_varchar_table_is_refused_with_the_fix_in_the_message(self) -> None:
+        engine = self.engine_with_key_column("VARCHAR(191)")
+        with pytest.raises(StoreError, match="ALTER TABLE justonce_keys MODIFY"):
+            SQLAlchemyStore(engine)
+
+    def test_a_binary_collation_that_pads_spaces_is_refused_too(self) -> None:
+        # utf8mb4_bin fixes case and accents but still compares `k` and `k ` equal.
+        engine = self.engine_with_key_column(
+            "VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+        )
+        with pytest.raises(StoreError, match="collation utf8mb4_bin"):
+            SQLAlchemyStore(engine, create_schema=False)
+
+    def test_the_message_s_alter_makes_the_table_usable(self) -> None:
+        engine = self.engine_with_key_column("VARCHAR(191)")
+        with pytest.raises(StoreError) as refused:
+            SQLAlchemyStore(engine)
+        statement = str(refused.value).split("Convert it once: ", 1)[1]
+        with engine.begin() as conn:
+            conn.execute(text(statement))
+
+        store = SQLAlchemyStore(engine)
+        assert store.claim("charge:v1:Order-1", "h", 60).won
+        assert store.claim("charge:v1:order-1", "h", 60).won
+
+    def test_no_table_and_no_schema_is_not_refused(self) -> None:
+        engine = create_engine(os.environ["JUSTONCE_TEST_MYSQL_URL"], future=True)
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE IF EXISTS justonce_keys"))
+        SQLAlchemyStore(engine, create_schema=False)
+
+
 class TestSQLAlchemySpecifics:
     def test_an_unsupported_dialect_is_refused_at_construction(self) -> None:
         """Not served by a generic statement that races.

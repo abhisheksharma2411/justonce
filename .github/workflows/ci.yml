@@ -41,6 +41,20 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: justonce_test
+        ports: ["3306:3306"]
+        # Over TCP on purpose: during initialisation the image runs a
+        # temporary server on the socket only, and a socket ping would pass
+        # before the real one is listening.
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -proot --silent"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
       mongo:
         image: mongo:7
         ports: ["27017:27017"]
@@ -65,8 +79,9 @@ jobs:
       - name: Lint
         run: ruff check src tests
 
-      - name: Test (SQLite + Postgres + Redis + MongoDB conformance)
+      - name: Test (SQLite + Postgres + MySQL + Redis + MongoDB conformance)
         env:
+          JUSTONCE_TEST_MYSQL_URL: mysql+pymysql://root:root@127.0.0.1:3306/justonce_test
           JUSTONCE_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/justonce_test
           JUSTONCE_TEST_REDIS_URL: redis://localhost:6379/0
           JUSTONCE_TEST_MONGO_URL: mongodb://localhost:27017

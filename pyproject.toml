@@ -61,6 +61,9 @@ dev = [
     # lets the claim script read TIME before it writes.
     "redis>=5.0",
     "pymongo>=4.6",
+    # The SQLAlchemy store's MySQL dialect runs in CI against MySQL 8.4, whose
+    # default caching_sha2_password auth needs the RSA extra over plain TCP.
+    "pymysql[rsa]>=1.1",
     # The SDK, not just the API: the tracing tests assert against real spans,
     # because OpenTelemetry's own rules (attribute types, a span ended twice,
     # a start after an end) are what a mock would happily accept.

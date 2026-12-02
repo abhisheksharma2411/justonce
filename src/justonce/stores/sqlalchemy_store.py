@@ -198,13 +198,21 @@ _SQLITE = _Dialect(
 #:
 #: 191 rather than 255: utf8mb4 is four bytes per character and the InnoDB index
 #: prefix limit is 767 bytes on the older row formats still in the field.
+#:
+#: `VARBINARY`, not `VARCHAR`, because a key is the same key only if it is the
+#: same string. A `VARCHAR` takes the table's collation, and MySQL's default
+#: (`utf8mb4_0900_ai_ci`) is case- and accent-insensitive: `charge:v1:Order-1`
+#: and `charge:v1:order-1` hit one primary key, and the second intent is read as
+#: a replay of the first. `utf8mb4_bin` fixes case and accents but pads with
+#: spaces, so `k` and `k ` still collide. Bytes compare exactly. 764 bytes holds
+#: 191 characters of utf8mb4 at four bytes each, under the same 767-byte limit.
 _MYSQL = _Dialect(
     name="mysql",
     # `now()` in MySQL is also the statement's time, but unlike Postgres it does
     # not freeze for the transaction; `now(6)` adds the subsecond resolution a
     # lease needs.
     now="UNIX_TIMESTAMP(now(6))",
-    key_type="VARCHAR(191)",
+    key_type="VARBINARY(764)",
     response_type="JSON",
     float_type="DOUBLE",
     quote="`",
@@ -222,6 +230,12 @@ _MYSQL = _Dialect(
     ),
     max_key_length=191,
 )
+
+
+def _text(value: Any) -> str:
+    """A column value as `str`, decoding the bytes a binary column returns."""
+    return value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else str(value)
+
 
 _DIALECTS = {
     "postgresql": _POSTGRES,
@@ -273,6 +287,37 @@ class SQLAlchemyStore:
             with self._engine.begin() as conn:
                 for statement in dialect.schema():
                     conn.execute(text(statement))
+        if dialect is _MYSQL:
+            self._refuse_an_inexact_key_column()
+
+    def _refuse_an_inexact_key_column(self) -> None:
+        """Refuse a MySQL table whose `key` column does not compare exactly.
+
+        `CREATE TABLE IF NOT EXISTS` leaves a table created before the key
+        became `VARBINARY` as it was, so the DDL fix alone does not reach it.
+        Its `VARCHAR` key takes a collation, and the default one treats two
+        keys that differ in case or accents as one. Running on it would read a
+        distinct intent as a replay. Refusing at construction, with the
+        statement that fixes it, is louder than that and cheaper to recover from.
+        """
+        row = self._fetchone(
+            "SELECT DATA_TYPE AS data_type, COLLATION_NAME AS collation_name "
+            "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() "
+            "AND TABLE_NAME = 'justonce_keys' AND COLUMN_NAME = 'key'"
+        )
+        if row is None:
+            return  # no table yet; whoever creates it decides, and the DDL here is exact
+        mapping = row._mapping
+        data_type = _text(mapping["data_type"]).lower()
+        collation = mapping["collation_name"]
+        if data_type in ("varbinary", "binary") or collation is None:
+            return
+        raise StoreError(
+            f"justonce_keys.key is {data_type} with collation {_text(collation)}, which can "
+            "treat two different keys as one (case, accents or trailing spaces), so a "
+            "distinct effect would be read as a replay and never run. Convert it once: "
+            "ALTER TABLE justonce_keys MODIFY `key` VARBINARY(764) NOT NULL"
+        )
 
     # -- helpers ------------------------------------------------------------
 
@@ -307,7 +352,8 @@ class SQLAlchemyStore:
     def _record(self, row: Any) -> Record:
         mapping = row._mapping
         return Record(
-            key=mapping["key"],
+            # A `VARBINARY` key comes back as bytes on MySQL.
+            key=_text(mapping["key"]),
             state=State(mapping["state"]),
             request_hash=mapping["request_hash"],
             response=decode_response(mapping["response"]),
