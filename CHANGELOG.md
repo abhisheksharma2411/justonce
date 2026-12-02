@@ -59,6 +59,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`MySQLStore`**: the claim on MySQL 8 with no ORM, over PyMySQL
+  ([#1], [#42]). Passes the full conformance suite, including the 24-thread
+  claim race and the ledger query, against MySQL 8.4 in CI. `DjangoStore` and
+  `SQLAlchemyStore` already reached MySQL; this is for an application using
+  neither.
+
+  The claim is a plain `INSERT`, and only error 1062 means "lost".
+  `INSERT IGNORE` also turns a `NULL` into `''` and truncates an overlong
+  value, then reports the claim as won on a row that is not what was written;
+  `ON DUPLICATE KEY UPDATE` reports a duplicate as one affected row under
+  `CLIENT_FOUND_ROWS`. Both were checked against MySQL 8.4. The key column is
+  `VARBINARY`, as in `SQLAlchemyStore`'s MySQL schema, and the table is
+  shareable between the two. Every connection runs in UTC, so
+  `UNIX_TIMESTAMP(NOW(6))` is not ambiguous in the hour daylight saving
+  repeats, and with autocommit, so no read comes from an old `REPEATABLE READ`
+  snapshot. `autocommit`, `init_command` and `charset` cannot be overridden
+  through `connect_args`.
+
 - **The Flask and ASGI integrations scope the key to the caller**, as the
   Django one does. Clients choose idempotency keys, and two users who sent the
   same key with the same body to the same route shared one record: the second
@@ -322,8 +340,10 @@ conformance suite.
 [#63]: https://github.com/abhisheksharma2411/justonce/pull/63
 [#10]: https://github.com/abhisheksharma2411/justonce/issues/10
 [#52]: https://github.com/abhisheksharma2411/justonce/issues/52
+[#1]: https://github.com/abhisheksharma2411/justonce/issues/1
 [#4]: https://github.com/abhisheksharma2411/justonce/issues/4
 [#41]: https://github.com/abhisheksharma2411/justonce/issues/41
+[#42]: https://github.com/abhisheksharma2411/justonce/issues/42
 [Unreleased]: https://github.com/abhisheksharma2411/justonce/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/abhisheksharma2411/justonce/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/abhisheksharma2411/justonce/releases/tag/v0.1.0

@@ -166,6 +166,23 @@ class StoreConformanceTests:
         keys = {r.key for r in store.unresolved(older_than=time.time() + 1)}
         assert keys == {"k0", "k1", "k2"}
 
+    def test_unresolved_is_oldest_first_and_honours_the_limit(self) -> None:
+        """The reconciliation work list is worked from the oldest record.
+
+        With a limit, the order decides which records are returned at all, so
+        a store that returns the newest first starves the oldest unknown
+        effect, which is the one most likely to have been forgotten.
+        """
+        store = self.make_store()
+        for i in range(3):
+            store.claim(f"k{i}", "h", TTL)
+            store.mark_unknown(f"k{i}")
+            # Past every bundled store's timestamp resolution, so the order is
+            # decided by the clock rather than by a tie.
+            time.sleep(0.02)
+        keys = [r.key for r in store.unresolved(older_than=time.time() + 1, limit=2)]
+        assert keys == ["k0", "k1"], f"expected the two oldest, oldest first; got {keys}"
+
     # -- reclaim ------------------------------------------------------------
 
     def test_expired_claim_is_reclaimable(self) -> None:
