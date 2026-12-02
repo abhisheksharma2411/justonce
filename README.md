@@ -35,6 +35,7 @@ The duplicates that matter are the irreversible ones: money moves, an email send
 pip install justonce                 # SQLite included, no dependencies
 pip install justonce[postgres]       # + Postgres store
 pip install justonce[redis]          # + Redis store
+pip install justonce[mongo]          # + MongoDB store
 pip install justonce[django]         # + Django store, uses your existing connection
 ```
 
@@ -83,6 +84,7 @@ mode you are actually in.
 | `DjangoStore` | you already run Django and want to reuse its connection | you haven't read the transaction caveat above |
 | `SQLAlchemyStore(engine)` | you already own a SQLAlchemy `Engine`, or you're on MySQL/MariaDB | you're on Postgres with no `Engine` — `PostgresStore` is one layer fewer |
 | `RedisStore("redis://...")` | you already run Redis and would rather not put the claim on your primary database | you need `justonce ledger` — Redis has no index that answers it, so it raises instead of scanning |
+| `MongoStore("mongodb://...")` | you already run a MongoDB replica set and want the ledger there, `justonce ledger` included | you are below MongoDB 4.2, which has no update pipelines or `$$NOW` |
 | `MemoryStore()` | unit-testing a handler without a database | anything else — see below |
 
 `MemoryStore` is a dict behind a lock. It passes the full conformance suite
@@ -102,6 +104,20 @@ has no memory of what already happened.
 
 If a key needs to survive process restarts, pass a real path
 (`SqliteStore("justonce.db")`) or use `PostgresStore` or `DjangoStore`.
+
+### MongoDB: what a failover can undo
+
+`MongoStore` writes and reads with **majority** concern, whatever the client
+was configured with. A claim the primary alone acknowledged can be rolled back
+when that primary fails over before a secondary copies it: the new primary has
+never seen the key, the client's retry wins a second claim, and the effect runs
+twice. A claim is reported as won only once a majority of the replica set holds
+it. That is one replication round trip per claim, and it is not optional.
+
+The claim is one `findOneAndUpdate` with an update pipeline, so create,
+reclaim and refuse are a single atomic write with timestamps from `$$NOW`.
+Expiry is a field that `sweep` reads, not a TTL index: a TTL index deletes on
+its own schedule and would remove in-progress and unknown records too.
 
 ### Knowing whether *this* call did the work
 

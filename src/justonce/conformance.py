@@ -236,6 +236,27 @@ class StoreConformanceTests:
         )
         assert _found(store.lookup("k")).response == "done"
 
+    def test_a_terminal_record_past_retention_is_still_a_replay_until_swept(self) -> None:
+        """Retention says when `sweep` may delete it, not that the key is free.
+
+        Until the sweep runs, a completed or burned record whose window has
+        passed must still answer a repeat with its outcome. A store whose
+        reclaim looks only at the hash and an expired deadline would take it
+        back as a dead lease and run the effect again.
+        """
+        store = self.make_store()
+        store.claim("done", "h", TTL)
+        store.complete("done", "ch_1", retention_seconds=-1)
+        store.claim("burned", "h", TTL)
+        store.fail("burned", terminal=True, retention_seconds=-1)
+
+        done = store.claim("done", "h", TTL)
+        burned = store.claim("burned", "h", TTL)
+
+        assert done.lost, "reclaimed a completed record as if it were an expired lease"
+        assert _found(done.record).response == "ch_1"
+        assert burned.lost, "reclaimed a terminal failure as if it were an expired lease"
+
     def test_terminal_record_without_retention_is_never_swept(self) -> None:
         """No retention means keep it. Losing a record costs more than storage."""
         store = self.make_store()
