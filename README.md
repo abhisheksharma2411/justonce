@@ -36,6 +36,7 @@ pip install justonce                 # SQLite included, no dependencies
 pip install justonce[postgres]       # + Postgres store
 pip install justonce[redis]          # + Redis store
 pip install justonce[mongo]          # + MongoDB store
+pip install justonce[mysql]          # + MySQL store, no ORM
 pip install justonce[django]         # + Django store, uses your existing connection
 ```
 
@@ -82,7 +83,8 @@ mode you are actually in.
 | `SqliteStore("path.db")` | single host — local dev, tests, a single-instance deployment | you're running more than one machine or worker process |
 | `PostgresStore` | a fleet of workers sharing state, no existing Django app | — |
 | `DjangoStore` | you already run Django and want to reuse its connection | you haven't read the transaction caveat above |
-| `SQLAlchemyStore(engine)` | you already own a SQLAlchemy `Engine`, or you're on MySQL/MariaDB | you're on Postgres with no `Engine` — `PostgresStore` is one layer fewer |
+| `SQLAlchemyStore(engine)` | you already own a SQLAlchemy `Engine`, or you're on MariaDB | you're on Postgres or MySQL with no `Engine`; `PostgresStore` and `MySQLStore` are one layer fewer |
+| `MySQLStore("mysql://...")` | a fleet sharing state on MySQL 8, with no ORM | your keys can be longer than 191 characters |
 | `RedisStore("redis://...")` | you already run Redis and would rather not put the claim on your primary database | you need `justonce ledger` — Redis has no index that answers it, so it raises instead of scanning |
 | `MongoStore("mongodb://...")` | you already run a MongoDB replica set and want the ledger there, `justonce ledger` included | you are below MongoDB 4.2, which has no update pipelines or `$$NOW` |
 | `MemoryStore()` | unit-testing a handler without a database | anything else — see below |
@@ -104,6 +106,22 @@ has no memory of what already happened.
 
 If a key needs to survive process restarts, pass a real path
 (`SqliteStore("justonce.db")`) or use `PostgresStore` or `DjangoStore`.
+
+### MySQL: keys that compare equal and are not
+
+A `VARCHAR` key compares under its collation, and MySQL's default
+(`utf8mb4_0900_ai_ci`) ignores case and accents, so `charge:v1:Order-1` and
+`charge:v1:order-1` would be one key and the second intent a replay of the
+first. `MySQLStore` keeps the key in a `VARBINARY` column, which compares bytes,
+and refuses to start on an existing table whose key column has a collation,
+naming the `ALTER` that converts it. `SQLAlchemyStore` does the same on MySQL.
+
+The claim is a plain `INSERT` that loses on error 1062, not `INSERT IGNORE`,
+which would also quietly truncate or default a value it could not store and go
+on to report the claim as won. Every connection runs with `time_zone = '+00:00'`,
+because `UNIX_TIMESTAMP(NOW())` in a zone with daylight saving is ambiguous for
+the hour the clocks go back, and with autocommit, so no read sees an old
+`REPEATABLE READ` snapshot.
 
 ### MongoDB: what a failover can undo
 

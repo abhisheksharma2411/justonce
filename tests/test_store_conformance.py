@@ -45,6 +45,23 @@ class TestPostgresStore(StoreConformanceTests):
         return store
 
 
+MYSQL_URL = os.environ.get("JUSTONCE_TEST_MYSQL_URL")
+
+
+@pytest.mark.skipif(not MYSQL_URL, reason="set JUSTONCE_TEST_MYSQL_URL to run")
+class TestMySQLStore(StoreConformanceTests):
+    def make_store(self):
+        import pymysql
+
+        from justonce.stores.mysql_store import MySQLStore, _parse_dsn
+
+        # Dropped rather than truncated: other MySQL tests build tables of
+        # other shapes under the same name, and conformance wants this one's.
+        with pymysql.connect(**_parse_dsn(MYSQL_URL)) as conn, conn.cursor() as cur:
+            cur.execute("DROP TABLE IF EXISTS justonce_keys")
+        return MySQLStore(MYSQL_URL)
+
+
 def test_the_two_postgres_ddls_declare_the_same_columns() -> None:
     """`PostgresStore` and `DjangoStore` share one table name in one database.
 

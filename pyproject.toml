@@ -41,6 +41,9 @@ dramatiq = ["dramatiq>=1.15"]
 rq = ["rq>=2.0"]
 redis = ["redis>=5.0"]
 mongo = ["pymongo>=4.6"]
+# The RSA extra because MySQL 8's default caching_sha2_password needs it for
+# the first login over a connection that is not TLS.
+mysql = ["pymysql[rsa]>=1.1"]
 examples = ["fastapi>=0.115", "uvicorn>=0.30"]
 dev = [
     "django>=4.2",
@@ -61,8 +64,9 @@ dev = [
     # lets the claim script read TIME before it writes.
     "redis>=5.0",
     "pymongo>=4.6",
-    # The SQLAlchemy store's MySQL dialect runs in CI against MySQL 8.4, whose
-    # default caching_sha2_password auth needs the RSA extra over plain TCP.
+    # MySQLStore and the SQLAlchemy store's MySQL dialect run in CI against
+    # MySQL 8.4, whose default caching_sha2_password auth needs the RSA extra
+    # over plain TCP.
     "pymysql[rsa]>=1.1",
     # The SDK, not just the API: the tracing tests assert against real spans,
     # because OpenTelemetry's own rules (attribute types, a span ended twice,
@@ -101,7 +105,7 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [[tool.mypy.overrides]]
-module = ["django.*", "celery.*", "flask_login.*"]
+module = ["django.*", "celery.*", "flask_login.*", "pymysql.*"]
 ignore_missing_imports = true
 
 [tool.mypy]

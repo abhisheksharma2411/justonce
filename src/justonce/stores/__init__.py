@@ -7,7 +7,8 @@ one to pick when the application already owns an `Engine`. `RedisStore` suits a
 deployment that already runs Redis and would rather not put the claim on its
 primary database; it holds the whole `Store` contract but not the ledger query,
 and its docstring says why. `MongoStore` puts the claim on a MongoDB replica set
-the application already runs, ledger query included. `MemoryStore` is for
+the application already runs, ledger query included. `MySQLStore` puts it on
+MySQL 8 with no ORM in between. `MemoryStore` is for
 tests, and its docstring says why it is not for anything else.
 
 Adding a backend is the most useful contribution to this project, and the
@@ -23,6 +24,7 @@ __all__ = [
     "Claim",
     "MemoryStore",
     "MongoStore",
+    "MySQLStore",
     "PostgresStore",
     "Record",
     "RedisStore",
@@ -48,6 +50,10 @@ def __getattr__(name: str) -> object:  # pragma: no cover - import shim
         from .mongo_store import MongoStore
 
         return MongoStore
+    if name == "MySQLStore":
+        from .mysql_store import MySQLStore
+
+        return MySQLStore
     if name == "RedisStore":
         from .redis_store import RedisStore
 
