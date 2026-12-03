@@ -380,6 +380,52 @@ class TestDjangoMySQLSpecifics:
         assert store.lookup("charge:v1:2") is not None
 
 
+# 01:30 on 1 November 2026 in New York happens twice: 05:30 UTC in daylight
+# time, then 06:30 UTC in standard time. These are the second one.
+REPEATED_0130 = 1793514600.0
+REPEATED_0159 = REPEATED_0130 + 29 * 60
+AFTER_0201 = REPEATED_0130 + 31 * 60
+
+
+@needs_mysql
+class TestDjangoMySQLRepeatedHour:
+    """Django does not set the MySQL session's time zone, so it is the
+    server's, which can have daylight saving. `SET timestamp` pins the
+    server's clock for the session, so the repeated hour can be tested on any
+    day."""
+
+    @pytest.fixture
+    def store(self):  # type: ignore[no-untyped-def]
+        alias = _mysql_table()
+        with connections[alias].cursor() as cur:
+            cur.execute("SET time_zone = 'America/New_York'")
+        try:
+            yield DjangoStore(using=alias, create_table=True)
+        finally:
+            with connections[alias].cursor() as cur:
+                cur.execute("SET time_zone = DEFAULT, timestamp = DEFAULT")
+
+    @staticmethod
+    def set_clock(at: float) -> None:
+        with connections["mysql"].cursor() as cur:
+            cur.execute("SET timestamp = %s", [at])
+
+    def test_now_is_exact_in_the_repeated_hour(self, store: DjangoStore) -> None:
+        self.set_clock(REPEATED_0130 + 0.123456)
+        assert store.now() == pytest.approx(REPEATED_0130 + 0.123456, abs=1e-6)
+
+    def test_a_lease_taken_in_the_repeated_hour_lasts_its_ttl(self, store: DjangoStore) -> None:
+        """Taken at 01:59 the second time, the lease must still hold at 02:01."""
+        self.set_clock(REPEATED_0159)
+        first = store.claim("charge:v1:1", "h", 15 * 60)
+        assert first.won
+        assert first.record is not None
+        assert first.record.created_at == pytest.approx(REPEATED_0159, abs=1e-6)
+
+        self.set_clock(AFTER_0201)
+        assert store.claim("charge:v1:1", "h", 15 * 60).lost
+
+
 class TestKeyWidth:
     """MySQL is the one bundled backend whose `key` column has a declared width.
 

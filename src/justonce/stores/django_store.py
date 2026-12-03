@@ -141,11 +141,15 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
 #: inside a long-running transaction would measure its lease from whenever that
 #: transaction opened.
 #:
-#: MySQL's `NOW(6)` is the statement's start time, which is what we want, and is
-#: replication-safe in a way `SYSDATE(6)` is not.
+#: On MySQL the statement's start time, which is replication-safe in a way
+#: `SYSDATE(6)` is not, read in UTC. Django leaves the session in the server's
+#: time zone, and `UNIX_TIMESTAMP(NOW(6))` in a zone with daylight saving is an
+#: hour early for the hour the clocks go back, so a lease taken then expires an
+#: hour too soon. `UTC_TIMESTAMP(6)` has no zone in it, and `TIMESTAMPDIFF`
+#: counts from the epoch in plain arithmetic.
 _NOW = {
     "postgresql": "EXTRACT(EPOCH FROM clock_timestamp())",
-    "mysql": "UNIX_TIMESTAMP(NOW(6))",
+    "mysql": "TIMESTAMPDIFF(MICROSECOND, '1970-01-01', UTC_TIMESTAMP(6)) / 1e6",
     "sqlite": "((julianday('now') - 2440587.5) * 86400.0)",
 }
 

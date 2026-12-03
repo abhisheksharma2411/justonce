@@ -214,8 +214,8 @@ twice.
 
 So **every timestamp comes from the store's clock, never the caller's**. The
 stores compute `now` inside SQL — `clock_timestamp()` on Postgres,
-`UNIX_TIMESTAMP(NOW(6))` on MySQL, `julianday('now')` on SQLite — so the one
-clock every host shares is the database's:
+`UTC_TIMESTAMP(6)` counted from the epoch on MySQL, `julianday('now')` on
+SQLite — so the one clock every host shares is the database's:
 
 ```python
 store.now()          # the database server's clock, as a Unix timestamp
@@ -225,6 +225,12 @@ store.clock          # "store", or "process" for MemoryStore
 NTP skew of a second or two is normal. Minutes happen after a VM resume or with
 a broken time daemon, and a fifteen-minute default lease does not survive a
 thirty-minute skew.
+
+On MySQL the expression matters as much as the clock. `UNIX_TIMESTAMP(NOW(6))`
+goes through the session's time zone, and in a zone with daylight saving it
+reads an hour early for the hour the clocks go back. `SQLAlchemyStore` and
+`DjangoStore` use the application's connections and leave their zone alone, so
+they read `UTC_TIMESTAMP(6)` instead.
 
 `sweep()` follows the same rule: called with no argument it defers to the store's
 clock, because a sweeper on a fast host would otherwise delete records still

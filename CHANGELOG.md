@@ -26,6 +26,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the SQLAlchemy MySQL dialect against MySQL 8.4; it was previously skipped
   everywhere.
 
+- **On MySQL, `SQLAlchemyStore` and `DjangoStore` read the clock an hour early
+  for the hour daylight saving repeats, and a lease could expire as it was
+  taken.** Both computed timestamps as `UNIX_TIMESTAMP(NOW(6))`. `NOW()` is a
+  local time in the session's time zone, which for both stores is whatever the
+  application or the server set, and in the hour the clocks go back both
+  readings of 01:30 convert to the first one. Reproduced against MySQL 8.4 with
+  the session in `America/New_York` and the clock pinned with `SET timestamp`:
+  a claim with a 15-minute lease taken at the second 01:59 was reclaimed by
+  another worker at 02:01, so both ran the effect.
+
+  Both stores now read `UTC_TIMESTAMP(6)`, counted from the epoch with
+  `TIMESTAMPDIFF`, which has no time zone in it. The session's zone is left
+  alone, since these stores share the application's connections. `MySQLStore`
+  was not affected: it owns its connections and sets them to UTC.
+
 - **`DjangoStore` had the same case- and accent-insensitive key on MySQL**, and
   had never run against MySQL at all ([#41]). It now runs the conformance suite
   against MySQL 8.4 in CI, through Django's own MySQL backend and mysqlclient,
