@@ -154,6 +154,68 @@ class TestMySQLKeyColumn:
         SQLAlchemyStore(engine, create_schema=False)
 
 
+# 01:30 on 1 November 2026 in New York happens twice: 05:30 UTC in daylight
+# time, then 06:30 UTC in standard time. These are the second one.
+REPEATED_0130 = 1793514600.0
+REPEATED_0159 = REPEATED_0130 + 29 * 60
+AFTER_0201 = REPEATED_0130 + 31 * 60
+
+
+@pytest.mark.skipif(
+    not os.environ.get("JUSTONCE_TEST_MYSQL_URL"),
+    reason="set JUSTONCE_TEST_MYSQL_URL to run the MySQL dialect",
+)
+class TestMySQLRepeatedHour:
+    """The store borrows the app's engine, and its session can be in a zone
+    with daylight saving. `SET timestamp` pins the server's clock for the
+    session, so the repeated hour can be tested on any day."""
+
+    @staticmethod
+    def store_in_new_york():
+        from sqlalchemy import event
+        from sqlalchemy.pool import StaticPool
+
+        engine = create_engine(
+            os.environ["JUSTONCE_TEST_MYSQL_URL"], future=True, poolclass=StaticPool
+        )
+
+        @event.listens_for(engine, "connect")
+        def _zone(dbapi_conn, _record):  # type: ignore[no-untyped-def]
+            with dbapi_conn.cursor() as cur:
+                cur.execute("SET time_zone = 'America/New_York'")
+
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE IF EXISTS justonce_keys"))
+        return engine, SQLAlchemyStore(engine)
+
+    @staticmethod
+    def set_clock(engine, at: float) -> None:
+        with engine.begin() as conn:
+            conn.execute(text("SET timestamp = :t"), {"t": at})
+
+    def test_now_is_exact_in_the_repeated_hour(self) -> None:
+        engine, store = self.store_in_new_york()
+        self.set_clock(engine, REPEATED_0130 + 0.123456)
+        assert store.now() == pytest.approx(REPEATED_0130 + 0.123456, abs=1e-6)
+
+    def test_a_lease_taken_in_the_repeated_hour_lasts_its_ttl(self) -> None:
+        """Taken at 01:59 the second time, the lease must still hold at 02:01.
+
+        Read as the first 01:59, it was an hour old when it was taken, so a
+        15-minute lease expired at 02:00 and a second worker reclaimed it two
+        minutes in, while the first was still running the effect.
+        """
+        engine, store = self.store_in_new_york()
+        self.set_clock(engine, REPEATED_0159)
+        first = store.claim("charge:v1:1", "h", 15 * 60)
+        assert first.won
+        assert first.record is not None
+        assert first.record.created_at == pytest.approx(REPEATED_0159, abs=1e-6)
+
+        self.set_clock(engine, AFTER_0201)
+        assert store.claim("charge:v1:1", "h", 15 * 60).lost
+
+
 class TestSQLAlchemySpecifics:
     def test_an_unsupported_dialect_is_refused_at_construction(self) -> None:
         """Not served by a generic statement that races.

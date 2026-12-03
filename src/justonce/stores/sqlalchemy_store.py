@@ -189,6 +189,20 @@ _SQLITE = _Dialect(
     max_key_length=None,
 )
 
+#: MySQL's clock as a Unix timestamp, without the session's time zone.
+#:
+#: `UNIX_TIMESTAMP(NOW(6))` reads like that, but `NOW()` is a local time in the
+#: session's zone and `UNIX_TIMESTAMP` converts it back. In a zone with daylight
+#: saving the hour the clocks go back happens twice, both readings convert to
+#: the first, and for that hour every timestamp is an hour early. A lease taken
+#: then and running past the end of the hour has already expired, so a second
+#: worker reclaims it while the first is still running the effect. This store
+#: borrows the application's engine, whose session zone is the application's
+#: business, so the fix cannot be `SET time_zone`. `UTC_TIMESTAMP(6)` is the
+#: same instant with no zone in it, and `TIMESTAMPDIFF` counts from the epoch
+#: in plain arithmetic. `MySQLStore` owns its connections and sets them to UTC.
+MYSQL_NOW = "TIMESTAMPDIFF(MICROSECOND, '1970-01-01', UTC_TIMESTAMP(6)) / 1e6"
+
 #: MySQL cannot index an unbounded `TEXT` as a primary key, so the key column is
 #: a bounded `VARCHAR` and `max_key_length` refuses anything longer. That refusal
 #: is the point: MySQL otherwise truncates or errors depending on `sql_mode`, and
@@ -208,10 +222,9 @@ _SQLITE = _Dialect(
 #: 191 characters of utf8mb4 at four bytes each, under the same 767-byte limit.
 _MYSQL = _Dialect(
     name="mysql",
-    # `now()` in MySQL is also the statement's time, but unlike Postgres it does
-    # not freeze for the transaction; `now(6)` adds the subsecond resolution a
-    # lease needs.
-    now="UNIX_TIMESTAMP(now(6))",
+    # The statement's time in UTC, counted from the epoch, so the session's
+    # time zone never enters it. See `MYSQL_NOW`.
+    now=MYSQL_NOW,
     key_type="VARBINARY(764)",
     response_type="JSON",
     float_type="DOUBLE",
