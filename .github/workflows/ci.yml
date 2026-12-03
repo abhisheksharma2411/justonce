@@ -76,6 +76,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,postgres,redis,mongo,mysql]"
 
+      # Django's MySQL backend needs mysqlclient, which builds against the C
+      # client library. The tests fall back to PyMySQL where it is missing, so
+      # the import check stops CI from quietly running the fallback instead.
+      - name: Install mysqlclient for DjangoStore on MySQL
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q default-libmysqlclient-dev pkg-config
+          pip install mysqlclient
+          python -c "import MySQLdb; print('mysqlclient', MySQLdb.__version__)"
+
       - name: Lint
         run: ruff check src tests
 

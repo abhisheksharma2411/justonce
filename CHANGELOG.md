@@ -24,8 +24,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   The conformance suite gains `test_keys_are_compared_exactly`, and CI now runs
   the SQLAlchemy MySQL dialect against MySQL 8.4; it was previously skipped
-  everywhere. `DjangoStore`'s MySQL DDL has the same `VARCHAR` key and is still
-  untested on MySQL ([#41]).
+  everywhere.
+
+- **`DjangoStore` had the same case- and accent-insensitive key on MySQL**, and
+  had never run against MySQL at all ([#41]). It now runs the conformance suite
+  against MySQL 8.4 in CI, through Django's own MySQL backend and mysqlclient,
+  and that reproduced the bug: `charge:v1:order-1` was treated as
+  `charge:v1:Order-1`. The MySQL DDL is now `MySQLStore`'s schema exactly, with
+  a `VARBINARY(764)` key and the sweep index declared in the table, so the three
+  MySQL stores can share one table. A table whose key column has a collation is
+  refused on the store's first claim, naming the same `ALTER`.
+
+  The claim is now a plain `INSERT` that loses on error 1062 instead of
+  `INSERT IGNORE`. With `max_key_length=None`, `INSERT IGNORE` cut an overlong
+  key to the column width and claimed it, so two keys sharing a prefix became
+  one; MySQL now refuses the key in its default strict mode.
+
+  **Breaking on MySQL:** `MYSQL_KEY_LENGTH` is 191, down from 255, so a key of
+  192 to 255 characters now raises `KeyTooLongError`. 191 is the width the other
+  two MySQL stores use, and the only one that fits the 767-byte index limit of
+  the older row formats; the old comment said 255 did, but 255 characters at
+  four bytes is 1020. To keep longer keys, widen the column
+  (``ALTER TABLE justonce_keys MODIFY `key` VARBINARY(3072) NOT NULL``) and pass
+  `max_key_length=768`.
 
 - **Clock skew between hosts could let two of them run the same effect.** A
   claim's `expires_at` was written from the claiming host's wall clock and the

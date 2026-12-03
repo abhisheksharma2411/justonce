@@ -114,7 +114,9 @@ A `VARCHAR` key compares under its collation, and MySQL's default
 `charge:v1:order-1` would be one key and the second intent a replay of the
 first. `MySQLStore` keeps the key in a `VARBINARY` column, which compares bytes,
 and refuses to start on an existing table whose key column has a collation,
-naming the `ALTER` that converts it. `SQLAlchemyStore` does the same on MySQL.
+naming the `ALTER` that converts it. `SQLAlchemyStore` and `DjangoStore` do the
+same on MySQL; `DjangoStore` checks on its first claim, because Django settings
+usually build the store before the database is reachable.
 
 The claim is a plain `INSERT` that loses on error 1062, not `INSERT IGNORE`,
 which would also quietly truncate or default a value it could not store and go
@@ -546,29 +548,29 @@ The key comes from the **initiating event or the client** — never from the lay
 
 ### Key length
 
-`SqliteStore` and `PostgresStore` store keys in unbounded `TEXT`, so length is not a concern. **MySQL is the exception**: the shipped DDL declares a bounded `VARCHAR` (`SQLAlchemyStore` uses `VARCHAR(191)`, since utf8mb4 is four bytes per character and InnoDB's index prefix limit is 767 bytes on the older row formats), and namespaced keys get long faster than you'd expect — `operation_key("charge", tenant_id, order_id, attempt_id)` with UUIDs is already past 140 characters.
+`SqliteStore` and `PostgresStore` store keys in unbounded `TEXT`, so length is not a concern. **MySQL is the exception**: the shipped DDL declares a bounded `VARBINARY(764)` key in all three MySQL stores, which holds 191 characters, since utf8mb4 is four bytes per character and InnoDB's index prefix limit is 767 bytes on the older row formats, and namespaced keys get long faster than you'd expect — `operation_key("charge", tenant_id, order_id, attempt_id)` with UUIDs is already past 140 characters.
 
 Over-length keys are refused rather than stored, because the alternative is worse than an error:
 
 ```python
-KeyTooLongError: idempotency key is 300 characters and mysql stores 255;
-refusing to truncate it. Two keys sharing a 255-character prefix would
+KeyTooLongError: idempotency key is 300 characters and mysql stores 191;
+refusing to truncate it. Two keys sharing a 191-character prefix would
 collapse onto one and the second intent would never run.
 ```
 
 A truncated key is a *collided* key. The second intent is treated as a replay of the first, so its effect is **never applied** — a silently skipped payout, which nothing alerts on, unlike a duplicate one. Whether MySQL truncates or errors on its own depends on `sql_mode`, and a correctness guarantee cannot rest on a session variable.
 
-If 255 is too tight, widen the column and tell the store:
+If 191 is too tight, widen the column and tell the store:
 
 ```sql
-ALTER TABLE justonce_keys MODIFY `key` VARCHAR(768) NOT NULL;
+ALTER TABLE justonce_keys MODIFY `key` VARBINARY(3072) NOT NULL;
 ```
 
 ```python
 DjangoStore(max_key_length=768)
 ```
 
-768 is the widest a `VARCHAR` primary key can be under utf8mb4 — InnoDB caps index keys at 3072 bytes and utf8mb4 costs four bytes per character. The store can't detect the width for you: the DDL is `CREATE TABLE IF NOT EXISTS`, so an existing table keeps whatever it was created with, and guessing wide would reintroduce the truncation this prevents.
+768 characters is the most a 3072-byte key holds under utf8mb4 — InnoDB caps index keys at 3072 bytes on the DYNAMIC row format, and utf8mb4 costs four bytes per character. The store can't detect the width for you: the DDL is `CREATE TABLE IF NOT EXISTS`, so an existing table keeps whatever it was created with, and guessing wide would reintroduce the truncation this prevents.
 
 Writing your own store? Declare `max_key_length` if your key column has a fixed width, and leave it unset if it doesn't. [`justonce.conformance`](src/justonce/conformance.py) checks both cases.
 
