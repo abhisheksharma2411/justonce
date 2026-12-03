@@ -48,7 +48,7 @@ from .base import (
 )
 
 try:  # pragma: no cover - import guard
-    from django.db import connections
+    from django.db import IntegrityError, connections
     from django.db import transaction as django_transaction
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
@@ -57,25 +57,26 @@ except ImportError as exc:  # pragma: no cover
 
 TABLE = "justonce_keys"
 
-#: Width of the MySQL `key` column in the DDL below, and therefore the longest
-#: key this store will accept on MySQL.
+#: MySQL's error number for a duplicate key (`ER_DUP_ENTRY`).
+_MYSQL_DUP_ENTRY = 1062
+
+#: Longest key, in characters, that the MySQL `key` column holds whole.
 #:
 #: MySQL is the only bundled backend with a *declared* key width; Postgres and
-#: SQLite use unbounded `TEXT`. The number is not arbitrary — a `VARCHAR` index
-#: is limited to 3072 bytes on InnoDB's DYNAMIC row format, and utf8mb4 costs
-#: four bytes per character, so 768 is the widest a `VARCHAR` primary key can
-#: be. Staying at 255 keeps the DDL working on the older COMPACT row format,
-#: whose limit is 767 bytes.
+#: SQLite use unbounded `TEXT`. The column is `VARBINARY(764)`: 191 characters
+#: at utf8mb4's four bytes each, under the 767-byte index limit of InnoDB's
+#: older COMPACT row format. It is the same column `MySQLStore` and
+#: `SQLAlchemyStore` create, so the three can share one table.
 #:
-#: If 255 is too tight, widen the column and tell the store::
+#: If 191 is too tight, widen the column and tell the store::
 #:
-#:     ALTER TABLE justonce_keys MODIFY `key` VARCHAR(768) NOT NULL;
+#:     ALTER TABLE justonce_keys MODIFY `key` VARBINARY(3072) NOT NULL;
 #:     DjangoStore(max_key_length=768)
 #:
-#: The store cannot infer this: the DDL is `CREATE TABLE IF NOT EXISTS`, so an
-#: existing table keeps whatever width it was created with, and guessing wide
-#: would reintroduce exactly the silent truncation this guards against.
-MYSQL_KEY_LENGTH = 255
+#: 3072 bytes is InnoDB's index limit on the DYNAMIC row format. The store
+#: cannot infer this: the DDL is `CREATE TABLE IF NOT EXISTS`, so an existing
+#: table keeps whatever width it was created with.
+MYSQL_KEY_LENGTH = 191
 
 #: DDL per vendor.
 #:
@@ -84,7 +85,15 @@ MYSQL_KEY_LENGTH = 255
 #: `CREATE TABLE IF NOT EXISTS`, so in a database where both stores are used the
 #: one that runs first wins and the other silently inherits its shape. When the
 #: two disagreed on `response` (`JSONB` here, `TEXT` there) the loser read back
-#: a JSON string where the contract promises the response object.
+#: a JSON string where the contract promises the response object. The MySQL
+#: shape is `MySQLStore.SCHEMA` for the same reason, and a test holds both to it.
+#:
+#: The MySQL key is `VARBINARY`, not `VARCHAR`, because a key is the same key
+#: only if it is the same string. A `VARCHAR` compares under its collation, and
+#: MySQL's default (`utf8mb4_0900_ai_ci`) ignores case and accents, so
+#: `charge:v1:Order-1` and `charge:v1:order-1` were one key and the second
+#: intent was read as a replay of the first. `utf8mb4_bin` fixes those two but
+#: pads spaces. Bytes compare exactly.
 _DDL = {
     "postgresql": f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (
@@ -99,15 +108,17 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
 )""",
     "mysql": f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (
-    `key`          VARCHAR(255) PRIMARY KEY,
-    state          VARCHAR(32) NOT NULL,
-    request_hash   VARCHAR(255) NOT NULL,
-    response       LONGTEXT,
-    attempts       INT NOT NULL DEFAULT 1,
-    created_at     DOUBLE NOT NULL,
-    updated_at     DOUBLE NOT NULL,
-    expires_at     DOUBLE
-)""",
+    `key`         VARBINARY({MYSQL_KEY_LENGTH * 4}) PRIMARY KEY,
+    state         VARCHAR(16) NOT NULL,
+    request_hash  VARCHAR(128) NOT NULL,
+    response      JSON,
+    attempts      INTEGER NOT NULL DEFAULT 1,
+    created_at    DOUBLE NOT NULL,
+    updated_at    DOUBLE NOT NULL,
+    expires_at    DOUBLE,
+    KEY justonce_keys_state_updated (state, updated_at)
+)
+""",
     "sqlite": f"""
 CREATE TABLE IF NOT EXISTS {TABLE} (
     key           TEXT PRIMARY KEY,
@@ -151,10 +162,12 @@ def _insert(vendor: str) -> str:
     cols = "created_at, updated_at, expires_at"
     times = f"{now}, {now}, {now} + %s"
     if vendor == "mysql":
-        # MySQL has no ON CONFLICT DO NOTHING. INSERT IGNORE suppresses the
-        # duplicate-key error and reports 0 affected rows, which is the same signal.
+        # MySQL has no ON CONFLICT DO NOTHING, so a lost claim is the
+        # duplicate-key error, caught in `claim`. Not INSERT IGNORE: that turns
+        # every error into a warning, so an overlong key was cut to the column
+        # width and claimed as some other key.
         return (
-            f"INSERT IGNORE INTO {TABLE} (`key`, state, request_hash, {cols}) "
+            f"INSERT INTO {TABLE} (`key`, state, request_hash, {cols}) "
             f"VALUES (%s, %s, %s, {times})"
         )
     conflict = (
@@ -179,8 +192,9 @@ class DjangoStore:
         max_key_length: longest key the `key` column holds whole. Leave
             `"auto"` to follow the shipped DDL — `MYSQL_KEY_LENGTH` on MySQL,
             unbounded elsewhere. Pass an int if you widened the column, or
-            `None` to disable the check entirely, which re-exposes you to
-            silent truncation.
+            `None` to leave the width to the database. MySQL in its default
+            strict mode then refuses an overlong key; outside strict mode it
+            truncates it.
     """
 
     def __init__(
@@ -198,6 +212,9 @@ class DjangoStore:
         # local write from an external call — but once made, it is exact rather
         # than heuristic, so it can be enforced with no false positives.
         self.external_effects = external_effects
+        # Checked on first use rather than here: settings often build the store
+        # before the database is reachable.
+        self._key_column_checked = False
         if create_table:
             self.create_table()
 
@@ -256,11 +273,40 @@ class DjangoStore:
                 f"CREATE INDEX IF NOT EXISTS justonce_keys_state_updated "
                 f"ON {TABLE} (state, updated_at)"
                 if self.vendor != "mysql"
-                # MySQL rejects IF NOT EXISTS on CREATE INDEX; the PK covers the
-                # hot path and the sweep index is an optimisation, so skip it
-                # rather than fail construction.
+                # MySQL rejects IF NOT EXISTS on CREATE INDEX, so its DDL
+                # declares the index inside the table.
                 else "SELECT 1"
             )
+            self._check_key_column(cur)
+
+    def _check_key_column(self, cur: Any) -> None:
+        """Refuse a MySQL table whose `key` column does not compare exactly.
+
+        `CREATE TABLE IF NOT EXISTS` leaves a table from before the key became
+        `VARBINARY` as it was, and its `VARCHAR` key compares under a collation
+        that can treat two different keys as one. Postgres and SQLite compare
+        `TEXT` exactly, so there is nothing to check there.
+        """
+        if self._key_column_checked or self.vendor != "mysql":
+            return
+        cur.execute(
+            "SELECT DATA_TYPE, COLLATION_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = 'key'",
+            [TABLE],
+        )
+        row = cur.fetchone()
+        if row is not None:
+            data_type, collation = (_text(v) if v is not None else None for v in row)
+            if data_type not in ("varbinary", "binary") and collation is not None:
+                raise StoreError(
+                    f"{TABLE}.key is {data_type} with collation {collation}, which can treat "
+                    "two different keys as one (case, accents or trailing spaces), so a "
+                    "distinct effect would be read as a replay and never run. Convert it "
+                    f"once: ALTER TABLE {TABLE} MODIFY `key` "
+                    f"VARBINARY({MYSQL_KEY_LENGTH * 4}) NOT NULL"
+                )
+            # A missing table is not marked checked: it may be created later.
+            self._key_column_checked = True
 
     def in_ambient_transaction(self) -> bool:
         """True when this store's writes would roll back with the caller's block.
@@ -284,11 +330,8 @@ class DjangoStore:
         now_sql = _NOW[self.vendor]
         try:
             with self._conn.cursor() as cur:
-                cur.execute(
-                    _insert(self.vendor),
-                    [key, State.IN_PROGRESS.value, request_hash, ttl_seconds],
-                )
-                if cur.rowcount == 1:
+                self._check_key_column(cur)
+                if self._inserted(cur, key, request_hash, ttl_seconds):
                     return Claim(won=True, record=self._get(cur, key))
 
                 # Lost the insert. Reclaim only if the holder's lease expired,
@@ -314,6 +357,23 @@ class DjangoStore:
                 return Claim(won=False, record=self._get(cur, key))
         except Exception as exc:
             raise StoreError(f"django claim failed for {key!r}: {exc}") from exc
+
+    def _inserted(self, cur: Any, key: str, request_hash: str, ttl_seconds: float) -> bool:
+        """Try the claiming insert. False when the key is already taken."""
+        params = [key, State.IN_PROGRESS.value, request_hash, ttl_seconds]
+        if self.vendor != "mysql":
+            cur.execute(_insert(self.vendor), params)
+            return bool(cur.rowcount == 1)
+        try:
+            cur.execute(_insert("mysql"), params)
+        except IntegrityError as exc:
+            # Only a duplicate key means "lost". Django raises IntegrityError
+            # for some other MySQL errors too, such as a NULL in a NOT NULL
+            # column, and those must fail loudly.
+            if exc.args[0] != _MYSQL_DUP_ENTRY:
+                raise
+            return False
+        return True
 
     def complete(self, key: str, response: Any, *, retention_seconds: float | None = None) -> None:
         self._terminal(key, State.SUCCEEDED, response, retention_seconds)
@@ -499,7 +559,8 @@ class DjangoStore:
     @staticmethod
     def _row(row: Any) -> Record:
         return Record(
-            key=row[0],
+            # MySQL's VARBINARY key comes back as bytes.
+            key=_text(row[0]),
             state=State(row[1]),
             request_hash=row[2],
             response=decode_response(row[3]),
@@ -508,3 +569,7 @@ class DjangoStore:
             updated_at=row[6],
             expires_at=row[7],
         )
+
+
+def _text(value: Any) -> str:
+    return value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else str(value)

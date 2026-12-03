@@ -49,6 +49,8 @@ from django.db import connections, transaction  # noqa: E402
 
 from justonce import Idempotent, KeyTooLongError, operation_key  # noqa: E402
 from justonce.conformance import StoreConformanceTests  # noqa: E402
+from justonce.errors import StoreError  # noqa: E402
+from justonce.stores.base import State  # noqa: E402
 from justonce.stores.django_store import TABLE, DjangoStore  # noqa: E402
 
 
@@ -217,12 +219,173 @@ class TestDjangoStorePostgres(StoreConformanceTests):
         return _fresh("pg")
 
 
+MYSQL_URL = os.environ.get("JUSTONCE_TEST_MYSQL_URL")
+needs_mysql = pytest.mark.skipif(not MYSQL_URL, reason="set JUSTONCE_TEST_MYSQL_URL to run")
+
+
+def _mysql_alias() -> str:
+    """Register the MySQL test database as the `mysql` alias, once.
+
+    Django's MySQL backend needs mysqlclient, which CI installs. It needs a C
+    client library, so where it is missing PyMySQL stands in for it, which is
+    how the class runs on a laptop with only the `dev` extra. Django checks the
+    driver's version, so the stand-in reports the oldest mysqlclient it accepts.
+
+    Every loaded `pymysql` module is aliased, not just the package as
+    `install_as_MySQLdb` does. Otherwise Django's `import MySQLdb.converters`
+    loads a second copy of `pymysql.err` and rebinds `pymysql.err` to it, and
+    `MySQLStore`'s `except pymysql.err.IntegrityError` stops matching.
+    """
+    if "mysql" in connections.databases:
+        return "mysql"
+    try:
+        import MySQLdb  # noqa: F401
+    except ImportError:
+        import sys
+
+        import pymysql
+        import pymysql.converters
+
+        pymysql.version_info = (2, 2, 1, "final", 0)
+        for name, module in list(sys.modules.items()):
+            if name == "pymysql" or name.startswith("pymysql."):
+                sys.modules["MySQLdb" + name[len("pymysql") :]] = module
+
+    from urllib.parse import unquote, urlparse
+
+    u = urlparse(MYSQL_URL)
+    connections.databases["mysql"] = {
+        "ENGINE": "django.db.backends.mysql",
+        "NAME": u.path.lstrip("/"),
+        "USER": unquote(u.username or ""),
+        "PASSWORD": unquote(u.password or ""),
+        "HOST": u.hostname or "",
+        "PORT": str(u.port or 3306),
+        "OPTIONS": {},
+        "TIME_ZONE": None,
+        "CONN_MAX_AGE": 0,
+        "CONN_HEALTH_CHECKS": False,
+        "AUTOCOMMIT": True,
+        "ATOMIC_REQUESTS": False,
+    }
+    return "mysql"
+
+
+def _mysql_table(definition: str | None = None) -> str:
+    """Drop the table, and recreate it by hand with `definition` as its key."""
+    alias = _mysql_alias()
+    with connections[alias].cursor() as cur:
+        cur.execute(f"DROP TABLE IF EXISTS {TABLE}")
+        if definition is not None:
+            cur.execute(
+                f"CREATE TABLE {TABLE} (`key` {definition} PRIMARY KEY, "
+                "state VARCHAR(32) NOT NULL, request_hash VARCHAR(255) NOT NULL, "
+                "response LONGTEXT, attempts INT NOT NULL DEFAULT 1, "
+                "created_at DOUBLE NOT NULL, updated_at DOUBLE NOT NULL, expires_at DOUBLE)"
+            )
+    return alias
+
+
+@needs_mysql
+class TestDjangoStoreMySQL(StoreConformanceTests):
+    """The MySQL dialect (#41): `INSERT` instead of `ON CONFLICT`, a quoted
+    `key` column, and a key that has to compare bytes, not a collation."""
+
+    def make_store(self) -> DjangoStore:
+        return DjangoStore(using=_mysql_table(), create_table=True)
+
+
+@needs_mysql
+class TestDjangoMySQLSpecifics:
+    def test_the_table_is_shared_with_mysql_store(self) -> None:
+        """Same table name, and whichever store creates it decides its shape."""
+        pytest.importorskip("pymysql")
+        from justonce.stores.mysql_store import MySQLStore
+
+        django_store = DjangoStore(using=_mysql_table(), create_table=True)
+        mysql_store = MySQLStore(MYSQL_URL or "", create_schema=False)
+
+        assert django_store.claim("charge:v1:Order-1", "h", 60).won
+        assert mysql_store.claim("charge:v1:Order-1", "h", 60).lost
+        assert mysql_store.claim("charge:v1:order-1", "h", 60).won
+        record = django_store.lookup("charge:v1:order-1")
+        assert record is not None and record.key == "charge:v1:order-1"
+
+    def test_the_old_varchar_table_is_refused_with_the_fix_in_the_message(self) -> None:
+        """`CREATE TABLE IF NOT EXISTS` leaves the old table alone, so the
+        store has to notice it rather than run on a key that ignores case."""
+        store = DjangoStore(using=_mysql_table("VARCHAR(255)"))
+        with pytest.raises(StoreError, match="ALTER TABLE justonce_keys MODIFY"):
+            store.claim("charge:v1:Order-1", "h", 60)
+        assert store.lookup("charge:v1:Order-1") is None
+
+    def test_a_table_created_after_the_first_claim_is_still_checked(self) -> None:
+        """No table is not a pass: the next claim must look again."""
+        store = DjangoStore(using=_mysql_table())
+        with pytest.raises(StoreError):
+            store.claim("k", "h", 60)  # no table yet
+        _mysql_table("VARCHAR(255)")
+        with pytest.raises(StoreError, match="collation"):
+            store.claim("charge:v1:Order-1", "h", 60)
+
+    def test_a_binary_collation_that_pads_spaces_is_refused_too(self) -> None:
+        alias = _mysql_table("VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+        with pytest.raises(StoreError, match="collation utf8mb4_bin"):
+            DjangoStore(using=alias, create_table=True)
+
+    def test_the_message_s_alter_makes_the_table_usable(self) -> None:
+        store = DjangoStore(using=_mysql_table("VARCHAR(255)"))
+        with pytest.raises(StoreError) as refused:
+            store.claim("k", "h", 60)
+        statement = str(refused.value).split("Convert it once: ", 1)[1]
+        with connections["mysql"].cursor() as cur:
+            cur.execute(statement)
+
+        store = DjangoStore(using="mysql")
+        assert store.claim("charge:v1:Order-1", "h", 60).won
+        assert store.claim("charge:v1:order-1", "h", 60).won
+
+    def test_an_overlong_key_with_the_guard_off_is_refused_not_truncated(self) -> None:
+        """`max_key_length=None` leaves the width to MySQL.
+
+        `INSERT IGNORE` turned MySQL's "data too long" into a warning and
+        stored the first 764 bytes, so these two keys became one, and the
+        second intent was read as a replay of the first.
+        """
+        store = DjangoStore(using=_mysql_table(), create_table=True, max_key_length=None)
+        first, second = "k" * 764 + "1", "k" * 764 + "2"
+        with pytest.raises(StoreError):
+            store.claim(first, "h", 60)
+        with pytest.raises(StoreError):
+            store.claim(second, "h", 60)
+        assert store.count_by_state() == {state: 0 for state in State}
+
+    def test_an_error_other_than_a_duplicate_is_not_a_lost_claim(self) -> None:
+        """Django raises `IntegrityError` for a NULL in a NOT NULL column too.
+
+        Read as a duplicate, that would be a lost claim on a key nobody holds.
+        """
+        store = DjangoStore(using=_mysql_table(), create_table=True)
+        with pytest.raises(StoreError, match="1048"):
+            store.claim("charge:v1:1", None, 60)  # type: ignore[arg-type]
+        assert store.lookup("charge:v1:1") is None
+
+    def test_a_lost_claim_leaves_the_callers_transaction_usable(self) -> None:
+        """The duplicate-key error is caught inside the caller's `atomic()`."""
+        store = DjangoStore(using=_mysql_table(), create_table=True)
+        assert store.claim("charge:v1:1", "h", 60).won
+        with transaction.atomic(using="mysql"):
+            assert store.claim("charge:v1:1", "h", 60).lost
+            assert store.claim("charge:v1:2", "h", 60).won
+        assert store.lookup("charge:v1:2") is not None
+
+
 class TestKeyWidth:
     """MySQL is the one bundled backend whose `key` column has a declared width.
 
-    There is no MySQL service in CI (see #41), so the parts that can be checked
-    without a server are checked here: that the guard's number still matches the
-    DDL that sets it, and that the vendor dispatch picks the right one.
+    The parts that can be checked without a server are checked here: that the
+    guard's number still matches the DDL that sets it, and that the vendor
+    dispatch picks the right one. The rest runs against MySQL above.
     """
 
     def test_the_declared_width_matches_the_ddl(self) -> None:
@@ -236,9 +399,15 @@ class TestKeyWidth:
         from justonce.stores.django_store import MYSQL_KEY_LENGTH
 
         ddl = DjangoStore.ddl("mysql")
-        assert f"`key`          VARCHAR({MYSQL_KEY_LENGTH})" in ddl, (
+        assert f"`key`         VARBINARY({MYSQL_KEY_LENGTH * 4})" in ddl, (
             f"the MySQL DDL and MYSQL_KEY_LENGTH ({MYSQL_KEY_LENGTH}) disagree:\n{ddl}"
         )
+
+    def test_the_mysql_ddl_is_mysql_store_s(self) -> None:
+        """Both create `justonce_keys` with `CREATE TABLE IF NOT EXISTS`, so in
+        a shared database the first one decides the shape for both."""
+        mysql_store = pytest.importorskip("justonce.stores.mysql_store")
+        assert " ".join(DjangoStore.ddl("mysql").split()) == " ".join(mysql_store.SCHEMA.split())
 
     def test_auto_follows_the_vendor(self) -> None:
         """SQLite here, so `auto` must report unbounded rather than MySQL's width."""
