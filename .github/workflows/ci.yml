@@ -84,7 +84,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q default-libmysqlclient-dev pkg-config
           pip install mysqlclient
-          python -c "import MySQLdb; print('mysqlclient', MySQLdb.__version__)"
+          python -c "import MySQLdb; print('mysqlclient', MySQLdb.version_info)"
 
       - name: Lint
         run: ruff check src tests
