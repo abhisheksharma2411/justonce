@@ -443,6 +443,38 @@ swept is a duplicate charge nobody can trace — so a healthy-looking removal
 count can sit in front of a backlog that is never going down. The age is the
 number to alert on.
 
+### What a claim costs, on your store
+
+The cost of a claim is almost all round trips to the store, so a number from
+someone else's machine answers a different question. Measure yours:
+
+```sh
+justonce bench --engine myapp.idempotency:engine
+#                                       p50          p99          max
+# first run (claim + record)       15.077 ms    20.035 ms    21.596 ms
+# replay (deduplicated)             6.495 ms    11.229 ms    24.044 ms
+# contended (8 callers, 1 key)     27.161 ms    37.083 ms    38.253 ms
+#
+# throughput: 149 runs/s, 8 workers on distinct keys
+# contended: 20 rounds, each ran the effect exactly once
+```
+
+That is `PostgresStore` against Postgres 16 in Docker on a laptop, and it is
+not flattering: the store opens a connection per operation, so the first run
+pays for three. `RedisStore` on the same machine was 0.54 ms and `SqliteStore`
+on a local file 0.16 ms.
+
+*First run* is the overhead on every effect that happens; *replay* is the
+common path in a retry storm. The contended phase releases `--workers` callers
+on one key at once and counts how many ran the effect: more than one in any
+round and the command exits 1, so a store whose claim is not atomic fails the
+run rather than posting good numbers. `--json` prints the same report with the
+Python build and platform, for publishing.
+
+It writes `2 × --iterations + --rounds` records under a namespace made fresh
+for the run, so no application key is read or written. They are terminal with
+zero retention, and the next `justonce sweep` removes them.
+
 ### Per-operation leases and replay windows
 
 `ttl_seconds` and `retention_seconds` are engine-wide defaults, and a process
