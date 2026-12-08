@@ -475,6 +475,41 @@ It writes `2 × --iterations + --rounds` records under a namespace made fresh
 for the run, so no application key is read or written. They are terminal with
 zero retention, and the next `justonce sweep` removes them.
 
+### Moving off a hand-rolled dedup table
+
+Most teams already have something: a `processed_ids` table checked before the
+effect. On the day justonce replaces it the ledger is empty, so the first retry
+of anything the old code already did finds no record and runs the effect again.
+Tell the engine how to ask the old table:
+
+```python
+def already_charged(key: str) -> bool:
+    order_id = key.rsplit(":", 1)[-1]
+    return db.exists("SELECT 1 FROM processed_payments WHERE order_id = %s", order_id)
+
+justonce.configure(store, legacy=already_charged)
+```
+
+It is asked once per key, by the caller that won the claim, just before the
+effect would run, and never again once the ledger holds the key. `True` records
+the key as succeeded without running the effect; `False` or `None` runs it as
+usual. Return `justonce.Prior({"id": row.charge_id})` instead of `True` to hand
+back what the old table kept, and replays return it like any recorded response.
+`Prior()` means it kept nothing, and the caller sees `response_available=False`.
+
+A lookup that raises, or answers with anything but `True`, `False`, `None` or a
+`Prior`, runs nothing and releases the claim: a row object is truthy and a count
+of zero is falsy, and reading either as an answer is a guess. On
+`AsyncIdempotent` the lookup may be `async def`.
+
+Two things to know. While old and new code both serve traffic during the
+deploy, one intent can still reach an old instance and a new one at once; that
+is the race the old table already had, limited to the rollout. And every hit
+fires `Hooks.legacy_duplicate_suppressed`, which `LoggingHooks` and
+`TracingHooks` report. Each hit is a duplicate the ledger alone would have let
+through, so once it has been zero for longer than your longest replay window,
+remove `legacy=` and the old table with it.
+
 ### Per-operation leases and replay windows
 
 `ttl_seconds` and `retention_seconds` are engine-wide defaults, and a process

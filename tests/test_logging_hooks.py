@@ -56,6 +56,7 @@ def test_every_event_emits_without_colliding_with_logrecord(logger, captured):
     record = Record(key="k", state=State.SUCCEEDED, request_hash="h", attempts=2)
 
     hooks.duplicate_suppressed("k", record)
+    hooks.legacy_duplicate_suppressed("k")
     hooks.claim_conflict("k")
     hooks.key_reuse("k")
     hooks.unknown_recorded("k")
@@ -65,6 +66,7 @@ def test_every_event_emits_without_colliding_with_logrecord(logger, captured):
 
     assert events(captured) == [
         "duplicate_suppressed",
+        "legacy_duplicate_suppressed",
         "claim_conflict",
         "key_reuse",
         "unknown_recorded",

@@ -20,7 +20,9 @@ left to drift. Only the await points below are async-specific.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
+import inspect
 import time
 from collections.abc import Awaitable
 from dataclasses import replace
@@ -40,6 +42,7 @@ from .machine import (
     settle,
     unguarded_run_allowed,
 )
+from .migration import LegacyLookup, Prior, as_prior
 from .namespacing import belongs, check_namespace, scoped, unscoped
 from .stores.base import Claim, Record, Store
 
@@ -131,6 +134,9 @@ class AsyncIdempotent:
 
     Mirrors `justonce.core.Idempotent`. Accepts an `AsyncStore`, or a sync
     `Store` which is wrapped in `ThreadedStore` automatically.
+
+    `legacy` may be a coroutine function as well as a plain one; its result is
+    awaited when it is awaitable. See `justonce.migration`.
     """
 
     def __init__(
@@ -147,9 +153,11 @@ class AsyncIdempotent:
         namespace: str | None = None,
         codec: ResponseCodec | None = None,
         store_response: bool = True,
+        legacy: LegacyLookup | None = None,
     ) -> None:
         check_windows(ttl_seconds, retention_seconds)
         check_namespace(namespace)
+        self.legacy = legacy
         if _is_async_store(store):
             self.store: AsyncStore = cast("AsyncStore", store)
         else:
@@ -202,6 +210,11 @@ class AsyncIdempotent:
         if claim.lost:
             emit(self.hooks, "claim_conflict", key)
             return await self._resolve_loser(stored, key, request_hash, claim.record)
+
+        if self.legacy is not None:
+            prior = await self._ask_legacy(stored, key)
+            if prior is not None:
+                return await self._record_prior(stored, key, prior, retention)
 
         started = time.monotonic()
         try:
@@ -261,6 +274,41 @@ class AsyncIdempotent:
         return found[:limit]
 
     # -- internals ----------------------------------------------------------
+
+    async def _ask_legacy(self, stored: str, key: str) -> Prior | None:
+        """See `Idempotent._ask_legacy`. Awaits the answer when it is awaitable."""
+        legacy = cast("LegacyLookup", self.legacy)
+        try:
+            answer = legacy(key)
+            if inspect.isawaitable(answer):
+                answer = await answer
+            return as_prior(answer)
+        except BaseException:
+            await self.store.fail(stored, terminal=False)
+            raise
+
+    async def _record_prior(
+        self, stored: str, key: str, prior: Prior, retention: float
+    ) -> Result:
+        """See `Idempotent._record_prior`."""
+        body = prior.response if prior.has_response else None
+        try:
+            await self.store.complete(
+                stored,
+                self.codec.encode(body) if self.store_response and prior.has_response else None,
+                retention_seconds=retention,
+            )
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await self.store.fail(stored, terminal=False)
+            raise
+        emit(self.hooks, "legacy_duplicate_suppressed", key)
+        return Result(
+            value=body,
+            executed=False,
+            record=self._strip(await self.store.lookup(stored)),
+            response_available=prior.has_response,
+        )
 
     def _decoded(self, key: str, record: Record | None) -> Record | None:
         """See `Idempotent._decoded` — the loser's view goes through the codec."""

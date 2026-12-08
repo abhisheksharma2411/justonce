@@ -76,6 +76,15 @@ class Hooks:
         worse than no metric.
         """
 
+    def legacy_duplicate_suppressed(self, key: str) -> None:
+        """The system being replaced had already applied an intent the ledger had no record of.
+
+        Fired only under `legacy=` (see `justonce.migration`). Each one is a
+        duplicate the ledger alone would have let through, so it is counted
+        apart from `duplicate_suppressed`: when this has stayed at zero for
+        longer than the longest replay window, the old table can be retired.
+        """
+
     def ran_unguarded(self, key: str) -> None:
         """An effect ran with no claim behind it — `OnStoreUnavailable.FAIL_OPEN`.
 
