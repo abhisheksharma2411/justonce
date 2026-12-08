@@ -239,6 +239,64 @@ def _reconcile(args: argparse.Namespace, out: Any) -> int:
     return 1 if result.failed else 0
 
 
+def _at_least(minimum: int) -> Any:
+    """An argparse type for a whole number no smaller than `minimum`."""
+
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"expected a whole number, got {text!r}") from None
+        if value < minimum:
+            raise argparse.ArgumentTypeError(f"must be at least {minimum}, got {value}")
+        return value
+
+    return parse
+
+
+def _bench(args: argparse.Namespace, out: Any) -> int:
+    import json
+
+    from .bench import NotBenchable, format_report, run_bench
+
+    try:
+        engine = load_engine(args.engine, requires=("run",))
+    except EngineLoadError as exc:
+        print(f"justonce bench: {exc}", file=sys.stderr)
+        return 2
+    try:
+        report = run_bench(
+            engine, iterations=args.iterations, workers=args.workers, rounds=args.rounds
+        )
+    except NotBenchable as exc:
+        print(f"justonce bench: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(report.as_dict(), indent=2), file=out)
+    else:
+        print(format_report(report), file=out)
+
+    if not report.ok:
+        # A failed run, however fast. Exit non-zero so a CI job that benchmarks
+        # a store cannot publish numbers from one whose claim is not atomic.
+        if report.duplicate_rounds:
+            print(
+                f"justonce bench: {report.duplicate_rounds} contended round(s) ran the "
+                "effect more than once; this store's claim is not atomic",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"justonce bench: {report.first_run_executed} of {report.iterations} "
+                f"fresh keys ran their effect and {report.replay_executed} replays "
+                "ran it again",
+                file=sys.stderr,
+            )
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="justonce",
@@ -318,6 +376,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="carry out the plan. Without this the command is read-only.",
     )
     reconcile.set_defaults(func=_reconcile)
+
+    bench = sub.add_parser(
+        "bench",
+        help="measure what a claim costs on this engine's store",
+        description=(
+            "Times the first run, the deduplicated replay, a contended race on "
+            "one key and throughput, against the store the engine writes to. "
+            "Writes 2 x iterations + rounds records under a fresh namespace, all "
+            "terminal with zero retention, so the next sweep removes them. "
+            "Exits 1 if any contended round ran the effect more than once."
+        ),
+    )
+    bench.add_argument("--engine", required=True, help=TARGET_HELP)
+    bench.add_argument(
+        "--iterations", type=_at_least(1), default=200,
+        help="fresh keys for the first-run, replay and throughput phases (default 200)",
+    )
+    bench.add_argument(
+        "--workers", type=_at_least(2), default=8,
+        help="concurrent callers for the contended and throughput phases (default 8)",
+    )
+    bench.add_argument(
+        "--rounds", type=_at_least(1), default=20,
+        help="contended rounds, each on its own key (default 20)",
+    )
+    bench.add_argument("--json", action="store_true", help="print the report as JSON")
+    bench.set_defaults(func=_bench)
 
     return parser
 

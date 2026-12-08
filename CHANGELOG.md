@@ -95,6 +95,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`justonce bench`**: what a claim costs on your own store ([#54]). Point it
+  at the application's engine, as `sweep` is, and it times four paths: a first
+  run (claim, no-op effect, record), the deduplicated replay, `--workers`
+  callers released together on one key, and throughput over distinct keys.
+  p50, p99 and max per phase, nearest rank, with the Python build, platform
+  and CPU count, as text or `--json`. `justonce.bench.run_bench` is the same
+  thing as a function.
+
+  The contended phase doubles as a check, and the command exits 1 when a round
+  ran the effect more than once, so a store whose claim is a `SELECT` then an
+  `INSERT` fails instead of reporting good numbers. Records go under a
+  namespace made fresh per run, are terminal with zero retention, and the next
+  `sweep` removes them; the run does not sweep itself. The engine's codec is on
+  the measured path and its hooks are not.
+
 - **`MySQLStore`**: the claim on MySQL 8 with no ORM, over PyMySQL
   ([#1], [#42]). Passes the full conformance suite, including the 24-thread
   claim race and the ledger query, against MySQL 8.4 in CI. `DjangoStore` and
@@ -380,6 +395,7 @@ conformance suite.
 [#4]: https://github.com/abhisheksharma2411/justonce/issues/4
 [#41]: https://github.com/abhisheksharma2411/justonce/issues/41
 [#42]: https://github.com/abhisheksharma2411/justonce/issues/42
+[#54]: https://github.com/abhisheksharma2411/justonce/issues/54
 [Unreleased]: https://github.com/abhisheksharma2411/justonce/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/abhisheksharma2411/justonce/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/abhisheksharma2411/justonce/releases/tag/v0.1.0
