@@ -122,6 +122,20 @@ class TestTheCallersSpan:
         assert event.attributes[ATTR_STATE] == "succeeded"
         assert event.attributes[ATTR_ATTEMPTS] == 3
 
+    def test_a_legacy_hit_is_visible_on_the_request_s_own_span(self, exporter: Any) -> None:
+        memory, tracer = exporter
+        with tracer.start_as_current_span("checkout"):
+            TracingHooks(tracer).legacy_duplicate_suppressed("k")
+
+        checkout = by_name(memory, "checkout")
+        assert checkout.attributes[ATTR_DEDUPLICATED] is True
+        event = next(
+            e for e in checkout.events if e.name == "justonce.legacy_duplicate_suppressed"
+        )
+        assert event.attributes[ATTR_KEY] == "k"
+        # The old system answering is not a failure of this request.
+        assert checkout.status.status_code is not trace.StatusCode.ERROR
+
     def test_key_reuse_marks_the_span_as_an_error(self, exporter: Any) -> None:
         memory, tracer = exporter
         with tracer.start_as_current_span("checkout"):

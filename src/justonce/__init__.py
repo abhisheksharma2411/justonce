@@ -46,6 +46,7 @@ from .errors import (
 from .hooks import Hooks
 from .keys import fingerprint, operation_key
 from .logging import LoggingHooks
+from .migration import Prior
 from .reconcile import Action, Outcome, Plan, ReconciliationProvider, Step
 from .stores.base import Claim, Record, State, Store
 
@@ -72,6 +73,7 @@ __all__ = [
     "OperationInFlightError",
     "Outcome",
     "Plan",
+    "Prior",
     "ReconciliationProvider",
     "Record",
     "ResponseCodec",

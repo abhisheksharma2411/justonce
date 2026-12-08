@@ -55,6 +55,7 @@ LOGGER_NAME = "justonce"
 #: drown the events that matter, while a failed one is worth seeing.
 DEFAULT_LEVELS: dict[str, int] = {
     "duplicate_suppressed": logging.INFO,
+    "legacy_duplicate_suppressed": logging.INFO,
     "claim_conflict": logging.INFO,
     "key_reuse": logging.WARNING,
     "unknown_recorded": logging.ERROR,
@@ -103,6 +104,9 @@ class LoggingHooks(Hooks):
             state=getattr(record.state, "value", record.state),
             attempts=record.attempts,
         )
+
+    def legacy_duplicate_suppressed(self, key: str) -> None:
+        self._log("legacy_duplicate_suppressed", key)
 
     def claim_conflict(self, key: str) -> None:
         self._log("claim_conflict", key)

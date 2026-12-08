@@ -95,6 +95,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`legacy=`: moving off a hand-rolled dedup table without a window**
+  ([#55]). On the day justonce replaces a `processed_ids` table the ledger is
+  empty, and the first retry of anything the old code already did would run the
+  effect again. Both engines now take `legacy=`, a lookup asked once per key by
+  the caller that won the claim, before the effect runs. `True` records the key
+  as succeeded without running it; `justonce.Prior(body)` does the same and
+  keeps what the old table held, through the codec; `False` or `None` runs the
+  effect. Once the ledger holds a key the lookup is never asked about it again.
+
+  It fails closed. A lookup that raises, or returns anything other than
+  `True`, `False`, `None` or a `Prior` (a truthy row, a zero count, an
+  un-awaited coroutine on the sync engine), runs nothing and releases the
+  claim; so does a failed write after a hit. The record carries the caller's
+  request hash, so a different payload under the same key still raises
+  `KeyReuseError`. Hits fire the new `Hooks.legacy_duplicate_suppressed`,
+  counted apart from ledger replays and reported by `LoggingHooks` and
+  `TracingHooks`; when it stays at zero past the longest replay window, the
+  old table can go. `AsyncIdempotent` accepts an `async def` lookup.
+
 - **`justonce bench`**: what a claim costs on your own store ([#54]). Point it
   at the application's engine, as `sweep` is, and it times four paths: a first
   run (claim, no-op effect, record), the deduplicated replay, `--workers`
@@ -396,6 +415,7 @@ conformance suite.
 [#41]: https://github.com/abhisheksharma2411/justonce/issues/41
 [#42]: https://github.com/abhisheksharma2411/justonce/issues/42
 [#54]: https://github.com/abhisheksharma2411/justonce/issues/54
+[#55]: https://github.com/abhisheksharma2411/justonce/issues/55
 [Unreleased]: https://github.com/abhisheksharma2411/justonce/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/abhisheksharma2411/justonce/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/abhisheksharma2411/justonce/releases/tag/v0.1.0

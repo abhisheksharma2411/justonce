@@ -58,6 +58,7 @@ ATTR_GUARDED = "justonce.guarded"
 #: Each is a thing that happened to a request that is already being traced, so
 #: it belongs in that request's timeline, not in a span of its own.
 DUPLICATE_SUPPRESSED = "justonce.duplicate_suppressed"
+LEGACY_DUPLICATE_SUPPRESSED = "justonce.legacy_duplicate_suppressed"
 CLAIM_CONFLICT = "justonce.claim_conflict"
 KEY_REUSE = "justonce.key_reuse"
 UNKNOWN_RECORDED = "justonce.unknown_recorded"
@@ -124,6 +125,13 @@ class TracingHooks(Hooks):
                 ATTR_ATTEMPTS: record.attempts,
             },
         )
+
+    def legacy_duplicate_suppressed(self, key: str) -> None:
+        # Deduplicated, as far as the request is concerned: the effect did not
+        # run here. The event name is what tells it apart from a ledger replay.
+        span = self._current_span()
+        span.set_attribute(ATTR_DEDUPLICATED, True)
+        span.add_event(LEGACY_DUPLICATE_SUPPRESSED, attributes={ATTR_KEY: self.display_key(key)})
 
     def claim_conflict(self, key: str) -> None:
         self._event(CLAIM_CONFLICT, key)

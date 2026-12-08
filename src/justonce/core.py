@@ -16,6 +16,8 @@ was charged" is a fact worth keeping.
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import time
 from collections.abc import Sequence
 from dataclasses import replace
@@ -39,6 +41,7 @@ from .machine import (
     settle,
     unguarded_run_allowed,
 )
+from .migration import LegacyLookup, Prior, as_prior
 from .namespacing import belongs, check_namespace, scoped, unscoped
 from .reconcile import Action, Applied, Plan, ReconciliationProvider, build_plan
 from .stores.base import Claim, Record, State, Store
@@ -94,6 +97,12 @@ class Idempotent:
         store_response: `False` records the outcome but not the body, so a
             replay is told the effect already ran and nothing else. Dedup is
             unchanged; the blast radius of the stored row is much smaller.
+        legacy: asks the system this one replaces whether it already applied
+            an intent, for keys the ledger has no record of. Called with the
+            caller's key, once, after the claim is won and before the effect
+            runs; returns `True`, `False`, `None` or a `Prior`. For moving off
+            a hand-rolled dedup table without a window — see
+            `justonce.migration`.
     """
 
     def __init__(
@@ -110,10 +119,12 @@ class Idempotent:
         namespace: str | None = None,
         codec: ResponseCodec | None = None,
         store_response: bool = True,
+        legacy: LegacyLookup | None = None,
     ) -> None:
         check_windows(ttl_seconds, retention_seconds)
         check_namespace(namespace)
         self.store = store
+        self.legacy = legacy
         self.hooks = hooks
         self.namespace = namespace
         self.codec = codec or ResponseCodec()
@@ -185,6 +196,11 @@ class Idempotent:
         if claim.lost:
             emit(self.hooks, "claim_conflict", key)
             return self._resolve_loser(stored, key, request_hash, claim.record)
+
+        if self.legacy is not None:
+            prior = self._ask_legacy(stored, key)
+            if prior is not None:
+                return self._record_prior(stored, key, prior, retention)
 
         started = time.monotonic()
         try:
@@ -509,6 +525,58 @@ class Idempotent:
         return Applied(completed=completed, released=released, stale=stale, failed=failed)
 
     # -- internals ----------------------------------------------------------
+
+    def _ask_legacy(self, stored: str, key: str) -> Prior | None:
+        """Ask the old system about a key this caller has just claimed.
+
+        Anything but a clear answer releases the claim and propagates. Nothing
+        has run yet, so releasing cannot cause a duplicate, and an old table
+        that cannot be read — or whose answer cannot be understood — is not
+        evidence that the effect never happened.
+        """
+        legacy = cast("LegacyLookup", self.legacy)
+        try:
+            answer = legacy(key)
+            if inspect.isawaitable(answer):
+                if inspect.iscoroutine(answer):
+                    answer.close()
+                raise TypeError(
+                    "the legacy lookup is async and this engine is not; "
+                    "use AsyncIdempotent, or a synchronous lookup"
+                )
+            return as_prior(answer)
+        except BaseException:
+            self.store.fail(stored, terminal=False)
+            raise
+
+    def _record_prior(self, stored: str, key: str, prior: Prior, retention: float) -> Result:
+        """Record what the old system already did, without running the effect.
+
+        Under the caller's own claim, so the request hash on the record is this
+        request's, and a later call with a different payload still raises
+        `KeyReuseError`. The body goes through the codec like any other.
+        """
+        body = prior.response if prior.has_response else None
+        try:
+            self.store.complete(
+                stored,
+                self.codec.encode(body) if self.store_response and prior.has_response else None,
+                retention_seconds=retention,
+            )
+        except BaseException:
+            # Nothing ran here either. Left IN_PROGRESS, the key would refuse
+            # every retry until the lease expired; released, the retry asks the
+            # old system again and gets the same answer.
+            with contextlib.suppress(Exception):
+                self.store.fail(stored, terminal=False)
+            raise
+        emit(self.hooks, "legacy_duplicate_suppressed", key)
+        return Result(
+            value=body,
+            executed=False,
+            record=self._strip(self.store.lookup(stored)),
+            response_available=prior.has_response,
+        )
 
     def _run_unguarded(self, effect: Callable[[], T]) -> Result:
         """Run the effect with no claim behind it. See `OnStoreUnavailable`.

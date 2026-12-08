@@ -31,6 +31,7 @@ from justonce import (
     KeyTooLongError,
     OnInFlight,
     OperationInFlightError,
+    Prior,
     State,
     StoreError,
     operation_key,
@@ -282,10 +283,41 @@ async def scenario_wait_replays_terminal(d: Any) -> tuple[list[Outcome], int]:
     return [first, second], charger.calls
 
 
+async def scenario_legacy_hit(d: Any) -> tuple[list[Outcome], int]:
+    """The old system already charged this order; the ledger had no record (#55)."""
+    key, charger = operation_key("charge", "old"), Charger()
+    first = await d.run(key, charger.charge, payload=PAYLOAD)
+    second = await d.run(key, charger.charge, payload=PAYLOAD)
+    return [first, second], charger.calls
+
+
+async def scenario_legacy_miss(d: Any) -> tuple[list[Outcome], int]:
+    key, charger = operation_key("charge", "new"), Charger()
+    first = await d.run(key, charger.charge, payload=PAYLOAD)
+    second = await d.run(key, charger.charge, payload=PAYLOAD)
+    return [first, second], charger.calls
+
+
+async def scenario_legacy_unreadable(d: Any) -> tuple[list[Outcome], int]:
+    key, charger = operation_key("charge", "down"), Charger()
+    first = await d.run(key, charger.charge, payload=PAYLOAD)
+    # Released, not burned: the retry asks again and gets a real answer.
+    second = await d.run(operation_key("charge", "new"), charger.charge, payload=PAYLOAD)
+    return [first, second], charger.calls
+
+
+def _legacy(key: str) -> Any:
+    if key.endswith(":down"):
+        raise ConnectionError("legacy table unreachable")
+    return Prior({"charge_id": "ch_legacy"}) if key.endswith(":old") else None
+
+
 CH1 = {"charge_id": "ch_1"}
 CH2 = {"charge_id": "ch_2"}
 WAIT_SHORT = {"on_in_flight": OnInFlight.WAIT, "wait_timeout": 0.2, "poll_interval": 0.02}
 WAIT_LONG = {"on_in_flight": OnInFlight.WAIT, "wait_timeout": 5.0}
+LEGACY = {"legacy": _legacy}
+CH_LEGACY = {"charge_id": "ch_legacy"}
 
 
 def ok(value: Any, executed: bool, state: State) -> Outcome:
@@ -320,6 +352,12 @@ SCENARIOS = [
      [raised(InFlightTimeout)], 0),
     (scenario_wait_replays_terminal, WAIT_LONG,
      [ok(CH1, True, State.SUCCEEDED), ok(CH1, False, State.SUCCEEDED)], 1),
+    (scenario_legacy_hit, LEGACY,
+     [ok(CH_LEGACY, False, State.SUCCEEDED), ok(CH_LEGACY, False, State.SUCCEEDED)], 0),
+    (scenario_legacy_miss, LEGACY,
+     [ok(CH1, True, State.SUCCEEDED), ok(CH1, False, State.SUCCEEDED)], 1),
+    (scenario_legacy_unreadable, LEGACY,
+     [raised(ConnectionError), ok(CH1, True, State.SUCCEEDED)], 1),
 ]
 
 IDS = [s[0].__name__.removeprefix("scenario_") for s in SCENARIOS]
