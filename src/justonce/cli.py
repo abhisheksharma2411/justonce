@@ -140,6 +140,40 @@ def _unresolved(args: argparse.Namespace, out: Any) -> int:
     return 0
 
 
+def _abandoned(args: argparse.Namespace, out: Any) -> int:
+    try:
+        engine = load_engine(args.engine, requires=("abandoned", "now"))
+    except EngineLoadError as exc:
+        print(f"justonce abandoned: {exc}", file=sys.stderr)
+        return 2
+
+    expired_for = 0.0
+    if args.expired_for is not None:
+        try:
+            expired_for = parse_duration(args.expired_for)
+        except ValueError as exc:
+            print(f"justonce abandoned: {exc}", file=sys.stderr)
+            return 2
+
+    from .errors import UnsupportedByStore
+
+    try:
+        records = engine.abandoned(expired_for=expired_for, limit=args.limit)
+    except UnsupportedByStore as exc:
+        print(f"justonce abandoned: {exc}", file=sys.stderr)
+        return 2
+    now = engine.now()
+    for record in records:
+        expired = max(0.0, now - record.expires_at)
+        print(
+            f"{record.key}\t{record.state.value}\tattempts={record.attempts}"
+            f"\tlease_expired={expired:.0f}s ago",
+            file=out,
+        )
+    print(f"{len(records)} abandoned claim(s)", file=sys.stderr)
+    return 0
+
+
 def _inspect(args: argparse.Namespace, out: Any) -> int:
     try:
         engine = load_engine(args.engine, requires=("lookup", "now"))
@@ -332,6 +366,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     unresolved.add_argument("--limit", type=int, default=100, help="maximum rows (default 100)")
     unresolved.set_defaults(func=_unresolved)
+
+    abandoned = sub.add_parser(
+        "abandoned",
+        help="list claims whose holder died and nobody came back for",
+        description=(
+            "Lists IN_PROGRESS records whose lease has run out: a worker took "
+            "the claim, then died before writing any outcome, and no retry has "
+            "reclaimed it. The effect may have run. `unresolved` does not list "
+            "these and `sweep` never deletes them. Read-only."
+        ),
+    )
+    abandoned.add_argument("--engine", required=True, help=TARGET_HELP)
+    abandoned.add_argument(
+        "--expired-for",
+        default=None,
+        help="only leases that ran out at least this long ago, e.g. 30s, 15m, 1h, 7d",
+    )
+    abandoned.add_argument("--limit", type=int, default=100, help="maximum rows (default 100)")
+    abandoned.set_defaults(func=_abandoned)
 
     inspect = sub.add_parser(
         "inspect",

@@ -95,6 +95,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`justonce abandoned`: claims whose holder died and nobody came back for.**
+  A worker killed mid-effect leaves its record `IN_PROGRESS`, and nothing marks
+  it `UNKNOWN`. A retry reclaims it once the lease runs out; when none comes, the
+  record stays forever. `unresolved` lists only `UNKNOWN`,
+  `oldest_unresolved_age` does not count it and `sweep` never deletes it, so an
+  effect that may have run was invisible to every operator tool.
+  `Idempotent.abandoned(expired_for=, limit=)` lists `IN_PROGRESS` records whose
+  lease ran out more than `expired_for` seconds ago, on the store's clock, and
+  the command prints them with how long ago the lease ran out. Read-only and
+  namespaced. It reads through the ledger query, paging past live claims rather
+  than filtering one page, and raises `UnsupportedByStore` on a store without it
+  (`RedisStore`). The conformance suite gains
+  `test_query_carries_the_lease_deadline`.
+
 - **`legacy=`: moving off a hand-rolled dedup table without a window**
   ([#55]). On the day justonce replaces a `processed_ids` table the ledger is
   empty, and the first retry of anything the old code already did would run the
