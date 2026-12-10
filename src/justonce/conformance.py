@@ -520,6 +520,23 @@ class StoreConformanceTests:
             store.claim(key, "h", TTL)
         assert len(store.query(limit=2)) == 2
 
+    def test_query_carries_the_lease_deadline(self) -> None:
+        """`Idempotent.abandoned` finds dead holders by `expires_at` on query rows.
+
+        A store that leaves it off its query rows makes every claim whose
+        holder died look live, so the list of effects that may have run with
+        nobody left to record them comes back empty.
+        """
+        store = self._ledger(self.make_store())
+        store.claim("dead", "h", ttl_seconds=-60)
+        store.claim("live", "h", ttl_seconds=3600)
+        now = store.now()
+
+        rows = {r.key: r for r in store.query(states=[State.IN_PROGRESS])}
+        dead, live = rows["dead"].expires_at, rows["live"].expires_at
+        assert dead is not None and dead < now, f"expired lease read back as {dead}"
+        assert live is not None and live > now, f"live lease read back as {live}"
+
     def test_lookup_missing_key_returns_none(self) -> None:
         assert self.make_store().lookup("nope") is None
 

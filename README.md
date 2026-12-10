@@ -431,6 +431,24 @@ exits 1 when no record exists, so a script can tell "nothing here" from "fine"
 without parsing text. Both are namespaced like the rest of the engine — a
 per-tenant engine cannot read another tenant's record by guessing a key.
 
+One kind of record neither command lists. A worker killed mid-effect (OOM,
+SIGKILL, a deploy) leaves its claim `IN_PROGRESS`, and nothing marks it
+`UNKNOWN`, because the process that would have is gone. A retry reclaims it once
+the lease runs out. If no retry ever comes, it stays there for good: not in
+`unresolved`, not counted by `oldest_unresolved_age`, never swept, and the effect
+may have run.
+
+```sh
+justonce abandoned --engine myapp.idempotency:engine --expired-for 15m
+# charge:order_734   in_progress   attempts=1   lease_expired=5412s ago
+```
+
+`engine.abandoned(expired_for=900)` is the same list in Python. Check these
+against the provider: they are also the keys where the next retry with the same
+payload runs the effect again. Expiry is judged on the store's clock, and the
+list needs a store with the ledger query, which is every bundled store except
+`RedisStore`; on that one it says so instead of printing nothing.
+
 As a cron entry:
 
 ```cron

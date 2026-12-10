@@ -436,6 +436,50 @@ class Idempotent:
         # should see 0 rather than a KeyError.
         return {state: counts.get(state, 0) for state in State}
 
+    def abandoned(self, *, expired_for: float = 0.0, limit: int = 100) -> list[Record]:
+        """Claims whose holder died and that nobody has come back for.
+
+        A worker killed mid-effect leaves its record IN_PROGRESS, and nothing
+        marks it UNKNOWN, because the process that would have is gone. A retry
+        reclaims it once the lease runs out; when no retry comes, it stays.
+        `unresolved` does not list it, `oldest_unresolved_age` does not count
+        it and `sweep` never deletes it, yet the effect may have run.
+
+        A record is abandoned when its lease ran out more than `expired_for`
+        seconds ago, judged on the store's clock for the same reason leases
+        are. Oldest claim first, like `query`. Read-only.
+
+        These are also the keys where the next retry with the same payload will
+        run the effect again, so check them against the provider before one
+        arrives.
+
+        Uses the ledger query protocol, so it raises `UnsupportedByStore` on a
+        store without it rather than reporting an empty list.
+        """
+        if expired_for < 0:
+            raise ValueError(f"expired_for cannot be negative: {expired_for}")
+        run = self._ledger_method("query")
+        prefix = self._scoped_prefix(None)
+        cutoff = self.store.now() - expired_for
+
+        # Filtering a single page under-reports: live claims taken earlier fill
+        # it and the dead one behind them is never read. So read forward until
+        # there are `limit` or the store runs out, as `unresolved` does.
+        found: list[Record] = []
+        seen = 0
+        page = max(limit * 4, 100)
+        while len(found) < limit:
+            want = seen + page
+            batch = run(prefix=prefix, states=[State.IN_PROGRESS], limit=want)[seen:]
+            seen += len(batch)
+            found.extend(
+                r for r in batch if r.expires_at is not None and r.expires_at < cutoff
+            )
+            if seen < want:
+                break
+            page *= 2
+        return [self._rekey(r) for r in found[:limit]]
+
     def _ledger_method(self, name: str) -> Callable[..., Any]:
         method = getattr(self.store, name, None)
         if not callable(method):
