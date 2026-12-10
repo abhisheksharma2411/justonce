@@ -95,6 +95,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Prometheus metrics: `justonce.prometheus`.** `PrometheusHooks` counts
+  each `Hooks` event (`justonce_duplicates_suppressed_total`,
+  `justonce_legacy_duplicates_suppressed_total`,
+  `justonce_claim_conflicts_total`, `justonce_key_reuse_total`,
+  `justonce_unknown_recorded_total`, `justonce_ran_unguarded_total`) and times
+  effects in `justonce_effect_duration_seconds`, labelled `outcome="ok"` or
+  `"error"`, with both series present from the start. No key is ever a label.
+  `LedgerCollector(engine)` exports `justonce_oldest_unresolved_age_seconds`
+  from `oldest_unresolved_age()` at scrape time, on the store's clock and in
+  the engine's namespace, 0 when nothing is unresolved. A store that cannot be
+  read sets `justonce_ledger_up` to 0 and leaves the age out instead of failing
+  the scrape. `registry=`, `prefix=` and `buckets=` are configurable.
+  `prometheus_client` is a new optional extra, `justonce[prometheus]`, and is
+  imported only when a class is built.
+
 - **`justonce abandoned`: claims whose holder died and nobody came back for.**
   A worker killed mid-effect leaves its record `IN_PROGRESS`, and nothing marks
   it `UNKNOWN`. A retry reclaims it once the lease runs out; when none comes, the
