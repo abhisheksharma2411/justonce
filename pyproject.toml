@@ -34,6 +34,7 @@ justonce = "justonce.cli:main"
 postgres = ["psycopg[binary]>=3.1"]
 django = ["django>=4.2"]
 otel = ["opentelemetry-api>=1.20"]
+prometheus = ["prometheus-client>=0.17"]
 flask = ["flask>=2.2"]
 sqlalchemy = ["sqlalchemy>=2.0"]
 celery = ["celery>=5.3"]
@@ -73,6 +74,9 @@ dev = [
     # a start after an end) are what a mock would happily accept.
     "opentelemetry-api>=1.20",
     "opentelemetry-sdk>=1.20",
+    # The real client, not a mock: the tests read the values back out of a
+    # registry, which is what a scrape would see.
+    "prometheus-client>=0.17",
     "mypy>=1.8",
     "pytest>=7.4",
     "pytest-asyncio>=0.23",

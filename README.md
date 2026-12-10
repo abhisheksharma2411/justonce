@@ -283,6 +283,37 @@ store's clock for the same reason leases are: computed against a host whose
 clock runs fast, this gauge reports an age that never happened, and it is the
 number the pager is attached to.
 
+**On Prometheus** there is nothing to write:
+
+```python
+from justonce.prometheus import LedgerCollector, PrometheusHooks
+
+engine = Idempotent(store, hooks=PrometheusHooks())
+LedgerCollector(engine)   # the backlog age, read at scrape time
+```
+
+`PrometheusHooks` counts every event above (`justonce_duplicates_suppressed_total`,
+`justonce_key_reuse_total`, `justonce_ran_unguarded_total` and the rest) and
+times effects in `justonce_effect_duration_seconds`, labelled `outcome="ok"` or
+`"error"`. No key is ever a label: one series per key would take down the
+Prometheus server, and keys carry customer ids.
+
+`LedgerCollector` exports `justonce_oldest_unresolved_age_seconds`, 0 when
+nothing is unresolved, from `oldest_unresolved_age()` on each scrape, so it is on
+the store's clock and scoped to the engine's namespace. If the store can't be
+read, `justonce_ledger_up` goes to 0 and the age is left out rather than failing
+the whole scrape, so alert on both:
+
+```yaml
+- alert: JustonceUnresolvedBacklog
+  expr: justonce_oldest_unresolved_age_seconds > 900
+- alert: JustonceLedgerUnreadable
+  expr: justonce_ledger_up == 0
+```
+
+Pass `registry=` and `prefix=` to either for a registry or names of your own;
+`buckets=` sets the histogram's. Install with `pip install justonce[prometheus]`.
+
 ### Reconciliation
 
 Prevention is never complete. When a process dies *between* the effect and recording it, the key is left `UNKNOWN` rather than cleaned up — because "we don't know whether the customer was charged" is a fact worth keeping.
