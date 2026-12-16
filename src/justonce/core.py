@@ -59,6 +59,11 @@ DEFAULT_TTL_SECONDS = 15 * 60
 #: later, and any provider dispute window.
 DEFAULT_RETENTION_SECONDS = 30 * 24 * 60 * 60
 
+# The longest `older_than` window `unresolved` accepts. Anything longer is a
+# Unix timestamp passed where a window was meant: as a window it lists nothing,
+# and that reads as an empty reconciliation queue.
+_LONGEST_WINDOW = 20 * 365 * 24 * 60 * 60
+
 
 # `OnInFlight` and `Result` are re-exported here so existing imports keep
 # working. Both now live in `justonce.machine`, alongside the decision logic the
@@ -347,19 +352,30 @@ class Idempotent:
         records sit on page two. So it reads forward until it has `limit` of its
         own or the store is exhausted.
 
-        `older_than` is passed to the store rather than filtered here, for the
-        same reason: filtering after the fact would page through records the
-        store could have skipped, and would let a burst of recent unknowns hide
-        the old ones that actually need reconciling.
+        `older_than` is a window in seconds: only records that have been
+        UNKNOWN for at least that long, which is what `--older-than 15m` on
+        the CLI passes. It is measured on the store's clock, as leases and
+        `abandoned` are, and handed to the store as the cutoff
+        `store.now() - older_than`, because `Store.unresolved` takes a point
+        in time. Filtering here instead would page through records the store
+        could have skipped, and would let a burst of recent unknowns hide the
+        old ones that actually need reconciling.
+
+        Raises:
+            ValueError: `older_than` is negative, or over twenty years, which
+                is a timestamp passed where a window was meant. As a window
+                it would list nothing, and an empty list reads as a
+                reconciliation queue with nothing in it.
         """
+        cutoff = self._unresolved_cutoff(older_than)
         if self.namespace is None:
-            return self.store.unresolved(older_than=older_than, limit=limit)
+            return self.store.unresolved(older_than=cutoff, limit=limit)
 
         found: list[Record] = []
         page = max(limit * 4, 100)
         seen = 0
         while len(found) < limit:
-            batch = self.store.unresolved(older_than=older_than, limit=seen + page)[seen:]
+            batch = self.store.unresolved(older_than=cutoff, limit=seen + page)[seen:]
             if not batch:
                 break
             seen += len(batch)
@@ -367,6 +383,20 @@ class Idempotent:
                 self._rekey(r) for r in batch if belongs(self.namespace, r.key)
             )
         return found[:limit]
+
+    def _unresolved_cutoff(self, older_than: float | None) -> float | None:
+        """Turn a window in seconds into the point in time stores filter on."""
+        if older_than is None:
+            return None
+        if older_than < 0:
+            raise ValueError(f"older_than cannot be negative: {older_than}")
+        if older_than > _LONGEST_WINDOW:
+            raise ValueError(
+                f"older_than is a window in seconds, not a timestamp: {older_than:.0f}s "
+                "is over twenty years. Pass e.g. 900 for records UNKNOWN for at "
+                "least 15 minutes."
+            )
+        return self.store.now() - older_than
 
     def query(
         self,

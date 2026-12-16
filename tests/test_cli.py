@@ -194,14 +194,48 @@ def test_unresolved_lists_only_unknown_records(monkeypatch, tmp_path, capsys):
     assert "1 unresolved record(s)" in capsys.readouterr().err
 
 
-def test_older_than_excludes_fresh_records(monkeypatch, tmp_path):
-    _install(monkeypatch, "recon_fresh", engine=_engine_with(tmp_path))
-    out = io.StringIO()
+def _store_two_hours_ahead():
+    """A MemoryStore whose clock reads two hours after the one it writes with.
 
+    Every record in it looks two hours old to anything that asks the store for
+    the time, which is how the engine measures `older_than`. That ages records
+    without sleeping and without editing them.
+    """
+    import time
+
+    from justonce.stores.memory import MemoryStore
+
+    store = MemoryStore()
+    store.now = lambda: time.time() + 7200  # type: ignore[method-assign]
+    return store
+
+
+def _aged_engine():
+    from justonce import Idempotent
+
+    engine = Idempotent(_store_two_hours_ahead())
+    engine.store.claim("order_1", "h1", 60)
+    engine.store.mark_unknown("order_1")
+    return engine
+
+
+def test_older_than_lists_records_past_the_window_and_hides_fresh_ones(monkeypatch):
+    # Both halves. The old version of this test checked only that a fresh
+    # record was hidden, which an `--older-than` that hid everything also did:
+    # the CLI passed 3600 and every store read it as a timestamp in 1970.
+    _install(monkeypatch, "recon_aged", engine=_aged_engine())
+
+    out = io.StringIO()
     assert main(
-        ["unresolved", "--engine", "recon_fresh:engine", "--older-than", "1h"], out=out
+        ["unresolved", "--engine", "recon_aged:engine", "--older-than", "1h"], out=out
     ) == 0
-    assert out.getvalue() == ""
+    assert "order_1" in out.getvalue(), "a record two hours old was hidden by --older-than 1h"
+
+    out = io.StringIO()
+    assert main(
+        ["unresolved", "--engine", "recon_aged:engine", "--older-than", "3h"], out=out
+    ) == 0
+    assert out.getvalue() == "", "a record two hours old was listed by --older-than 3h"
 
 
 def test_a_bad_duration_exits_two_without_listing(monkeypatch, tmp_path, capsys):

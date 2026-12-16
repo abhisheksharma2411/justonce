@@ -157,13 +157,30 @@ def test_a_failing_write_is_reported_and_the_run_continues(engine):
     assert [key for key, _ in result.failed] == ["a"]
 
 
-def test_older_than_is_passed_through(engine):
+def test_older_than_skips_a_record_that_may_still_be_in_flight(engine):
     """A record that just went UNKNOWN may still be in flight."""
     make_unknown(engine, "a")
     provider = Provider({"a": (Outcome.APPLIED, None)})
 
     assert len(engine.plan_reconciliation(provider, older_than=3600)) == 0
     assert provider.asked == [], "nothing should have been asked about"
+
+
+def test_older_than_still_plans_a_record_older_than_the_window(engine):
+    """The other half, which the test above cannot see on its own.
+
+    `older_than` used to reach the store unconverted, where 3600 was read as a
+    timestamp in 1970, so every record was skipped and the skip test passed for
+    the wrong reason. Here the store's clock reads two hours after the record
+    was written, so the record is two hours old by the clock leases use.
+    """
+    make_unknown(engine, "a")
+    real_now = engine.store.now
+    engine.store.now = lambda: real_now() + 7200  # type: ignore[method-assign]
+    provider = Provider({"a": (Outcome.APPLIED, None)})
+
+    assert len(engine.plan_reconciliation(provider, older_than=3600)) == 1
+    assert provider.asked == ["a"], "a record two hours old was not reconciled"
 
 
 def test_plan_counts_cover_every_action(engine):

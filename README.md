@@ -319,10 +319,14 @@ Pass `registry=` and `prefix=` to either for a registry or names of your own;
 Prevention is never complete. When a process dies *between* the effect and recording it, the key is left `UNKNOWN` rather than cleaned up — because "we don't know whether the customer was charged" is a fact worth keeping.
 
 ```python
-for record in engine.unresolved():
+for record in engine.unresolved(older_than=15 * 60):
     outcome = payments.lookup(idempotency_key=record.key)   # ask the provider
     ...
 ```
+
+`older_than` is a window in seconds, measured on the store's clock: records that
+have been `UNKNOWN` for at least that long. A record that went `UNKNOWN` a moment
+ago may still be in flight, so leave it alone for a while before asking.
 
 Alert on the **age** of the oldest unresolved record, not the count. A stuck reconciliation is invisible in a count that stays flat.
 
