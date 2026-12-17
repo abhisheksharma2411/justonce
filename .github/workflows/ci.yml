@@ -55,6 +55,11 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 60
+      # The image has no shell tools for a health check. It starts in about a
+      # second, long before the install steps below finish.
+      dynamodb:
+        image: amazon/dynamodb-local:3.3.2
+        ports: ["8000:8000"]
       mongo:
         image: mongo:7
         ports: ["27017:27017"]
@@ -74,7 +79,7 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,postgres,redis,mongo,mysql]"
+          pip install -e ".[dev,postgres,redis,mongo,mysql,dynamodb]"
 
       # Django's MySQL backend needs mysqlclient, which builds against the C
       # client library. The tests fall back to PyMySQL where it is missing, so
@@ -89,12 +94,13 @@ jobs:
       - name: Lint
         run: ruff check src tests
 
-      - name: Test (SQLite + Postgres + MySQL + Redis + MongoDB conformance)
+      - name: Test (SQLite + Postgres + MySQL + Redis + MongoDB + DynamoDB conformance)
         env:
           JUSTONCE_TEST_MYSQL_URL: mysql+pymysql://root:root@127.0.0.1:3306/justonce_test
           JUSTONCE_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/justonce_test
           JUSTONCE_TEST_REDIS_URL: redis://localhost:6379/0
           JUSTONCE_TEST_MONGO_URL: mongodb://localhost:27017
+          JUSTONCE_TEST_DYNAMODB_URL: http://localhost:8000
         run: pytest -q --cov=justonce --cov-report=term-missing
 
   types:
@@ -104,5 +110,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev,postgres,redis,mongo]"
+      - run: pip install -e ".[dev,postgres,redis,mongo,dynamodb]"
       - run: mypy

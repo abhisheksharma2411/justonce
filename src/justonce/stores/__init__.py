@@ -8,7 +8,9 @@ deployment that already runs Redis and would rather not put the claim on its
 primary database; it holds the whole `Store` contract but not the ledger query,
 and its docstring says why. `MongoStore` puts the claim on a MongoDB replica set
 the application already runs, ledger query included. `MySQLStore` puts it on
-MySQL 8 with no ORM in between. `MemoryStore` is for
+MySQL 8 with no ORM in between. `DynamoDBStore` puts it on DynamoDB, for
+a deployment on AWS with no database server to run; it holds the whole `Store`
+contract but not the ledger query. `MemoryStore` is for
 tests, and its docstring says why it is not for anything else.
 
 Adding a backend is the most useful contribution to this project, and the
@@ -22,6 +24,7 @@ from .sqlite import SqliteStore
 
 __all__ = [
     "Claim",
+    "DynamoDBStore",
     "MemoryStore",
     "MongoStore",
     "MySQLStore",
@@ -54,6 +57,10 @@ def __getattr__(name: str) -> object:  # pragma: no cover - import shim
         from .mysql_store import MySQLStore
 
         return MySQLStore
+    if name == "DynamoDBStore":
+        from .dynamodb_store import DynamoDBStore
+
+        return DynamoDBStore
     if name == "RedisStore":
         from .redis_store import RedisStore
 

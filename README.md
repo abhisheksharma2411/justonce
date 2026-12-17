@@ -37,6 +37,7 @@ pip install justonce[postgres]       # + Postgres store
 pip install justonce[redis]          # + Redis store
 pip install justonce[mongo]          # + MongoDB store
 pip install justonce[mysql]          # + MySQL store, no ORM
+pip install justonce[dynamodb]       # + DynamoDB store
 pip install justonce[django]         # + Django store, uses your existing connection
 ```
 
@@ -87,6 +88,7 @@ mode you are actually in.
 | `MySQLStore("mysql://...")` | a fleet sharing state on MySQL 8, with no ORM | your keys can be longer than 191 characters |
 | `RedisStore("redis://...")` | you already run Redis and would rather not put the claim on your primary database | you need `justonce ledger` — Redis has no index that answers it, so it raises instead of scanning |
 | `MongoStore("mongodb://...")` | you already run a MongoDB replica set and want the ledger there, `justonce ledger` included | you are below MongoDB 4.2, which has no update pipelines or `$$NOW` |
+| `DynamoDBStore("table")` | you are on AWS and would rather not run a database server for this | you need `justonce ledger`, which DynamoDB can answer only by scanning the table, so it raises instead |
 | `MemoryStore()` | unit-testing a handler without a database | anything else — see below |
 
 `MemoryStore` is a dict behind a lock. It passes the full conformance suite
@@ -138,6 +140,42 @@ The claim is one `findOneAndUpdate` with an update pipeline, so create,
 reclaim and refuse are a single atomic write with timestamps from `$$NOW`.
 Expiry is a field that `sweep` reads, not a TTL index: a TTL index deletes on
 its own schedule and would remove in-progress and unknown records too.
+
+### DynamoDB: a lease without a server clock
+
+```python
+import boto3
+from justonce.stores import DynamoDBStore
+
+justonce.configure(DynamoDBStore("justonce_keys", client=boto3.client("dynamodb")))
+```
+
+The claim is one conditional `UpdateItem`: create the item if there is none,
+reclaim it if the lease has expired and the request hash matches, fail the
+condition otherwise. A caller that loses gets the item back from its own failed
+write (`ReturnValuesOnConditionCheckFailure`), so losing costs one request.
+
+DynamoDB has no clock a condition can read, so the store takes DynamoDB's time
+from the `Date` header on every response and extrapolates with the monotonic
+clock, which a wall-clock jump does not move. A reading older than
+`clock_refresh_seconds` (5 by default), or one the wall clock and the monotonic
+clock disagree about, is refreshed with one `GetItem` before the next write.
+`Date` has whole-second resolution, so a lease this store writes can end up to
+about a second early. Fifteen minutes is the default lease; keep yours well
+above a few seconds.
+
+Retention uses DynamoDB TTL, on an attribute (`sweep_after`) that only terminal
+records with a retention carry, so TTL can never delete a lease or an `UNKNOWN`
+record. TTL deletes some time after the deadline, never before. `sweep()` does
+the same on demand with a `Scan`, which reads the whole table: on a large table,
+let TTL do it. `UNKNOWN` records are listed from a sparse index that holds
+nothing else.
+
+`create_table=True` creates the table, the index and the TTL setting. It is off
+by default, because in production the table belongs to your infrastructure
+code; `DynamoDBStore.create_table`'s docstring has the definition. Keys are
+limited to 512 characters, which fit DynamoDB's 2048-byte key whatever the
+characters are; pass `max_key_length=2048` if your keys are ASCII.
 
 ### Knowing whether *this* call did the work
 
@@ -236,6 +274,10 @@ they read `UTC_TIMESTAMP(6)` instead.
 clock, because a sweeper on a fast host would otherwise delete records still
 inside their retention window — and a swept record is a key the next delivery
 cannot find, so the effect runs again.
+
+`DynamoDBStore` cannot compute the time inside a write, because DynamoDB has no
+clock a condition can read. It reads DynamoDB's clock from the `Date` header of
+its responses instead, to within about a second; see the DynamoDB section above.
 
 `MemoryStore` is the exception and declares it with `clock = "process"`. It has
 no clock but the caller's, which is harmless only because no second process can
