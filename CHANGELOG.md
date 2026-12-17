@@ -122,6 +122,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Adyen adapter: `justonce.providers.adyen`** ([#18]). `idempotency_key()`
+  forwards the running effect's key as Adyen's `Idempotency-Key`, so a retry
+  after a lost response gets the first payment back instead of making a second.
+  Reproduced through Adyen's Python SDK: without it, a retry after a timeout
+  was a second payment. A key over Adyen's 64-character limit is sent as a
+  digest, never truncated. `reference()` gives the same value for the payment's
+  `reference`, which Adyen signs into its webhooks as `merchantReference`.
+
+  Adyen has no API to find a payment by reference, so
+  `AdyenWebhookReconciler` resolves `UNKNOWN` records from the webhooks your
+  endpoint stored: a successful `AUTHORISATION` completes the record, only
+  refusals release it, none leaves it unresolved, and two authorised
+  `pspReference`s for one key is an `ERROR` step. Every item is verified
+  against the webhook HMAC key first; one that does not verify is ignored and
+  listed in `rejected`, since a forged refusal would release the key and the
+  retry would pay twice. (Adyen's SDK helper checks only the first item of a
+  body.) `event_codes=` selects other events, such as refunds. The recorded
+  response leaves out `additionalData`. Adyen keeps keys for 7 to 14 days, so
+  resolve `UNKNOWN` records within the week.
+
 - **`DynamoDBStore`: the claim on DynamoDB** ([#2]), for a deployment on AWS
   with no database server to run. `pip install justonce[dynamodb]`. The claim
   is one conditional `UpdateItem`, which creates, reclaims (expired lease,
@@ -501,6 +521,7 @@ conformance suite.
 [#54]: https://github.com/abhisheksharma2411/justonce/issues/54
 [#55]: https://github.com/abhisheksharma2411/justonce/issues/55
 [#2]: https://github.com/abhisheksharma2411/justonce/issues/2
+[#18]: https://github.com/abhisheksharma2411/justonce/issues/18
 [Unreleased]: https://github.com/abhisheksharma2411/justonce/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/abhisheksharma2411/justonce/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/abhisheksharma2411/justonce/releases/tag/v0.1.0
