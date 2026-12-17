@@ -42,6 +42,10 @@ dramatiq = ["dramatiq>=1.15"]
 rq = ["rq>=2.0"]
 redis = ["redis>=5.0"]
 mongo = ["pymongo>=4.6"]
+# boto3 1.28 needs botocore 1.31, whose DynamoDB model has
+# ReturnValuesOnConditionCheckFailure on single-item writes, which is how a
+# lost claim reads the record without a second request.
+dynamodb = ["boto3>=1.28"]
 # The RSA extra because MySQL 8's default caching_sha2_password needs it for
 # the first login over a connection that is not TLS.
 mysql = ["pymysql[rsa]>=1.1"]
@@ -65,6 +69,7 @@ dev = [
     # lets the claim script read TIME before it writes.
     "redis>=5.0",
     "pymongo>=4.6",
+    "boto3>=1.28",
     # MySQLStore and the SQLAlchemy store's MySQL dialect run in CI against
     # MySQL 8.4, whose default caching_sha2_password auth needs the RSA extra
     # over plain TCP.
@@ -109,7 +114,7 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [[tool.mypy.overrides]]
-module = ["django.*", "celery.*", "flask_login.*", "pymysql.*"]
+module = ["django.*", "celery.*", "flask_login.*", "pymysql.*", "boto3.*", "botocore.*"]
 ignore_missing_imports = true
 
 [tool.mypy]

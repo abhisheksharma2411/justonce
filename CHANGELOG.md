@@ -122,6 +122,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`DynamoDBStore`: the claim on DynamoDB** ([#2]), for a deployment on AWS
+  with no database server to run. `pip install justonce[dynamodb]`. The claim
+  is one conditional `UpdateItem`, which creates, reclaims (expired lease,
+  matching request hash) or refuses in one atomic write, and a loser reads the
+  record off its own failed write with `ReturnValuesOnConditionCheckFailure`,
+  so losing costs one request.
+
+  DynamoDB has no clock a condition can read, so leases are measured on
+  DynamoDB's clock as read from the `Date` header of its responses, and
+  extrapolated with the monotonic clock. A reading older than
+  `clock_refresh_seconds` (5), or one across a wall-clock jump, is refreshed
+  with a `GetItem` first. A host thirty minutes fast cannot steal a live
+  lease, which the conformance suite checks. `Date` has whole-second
+  resolution, so a lease can end up to about a second early.
+
+  Retention uses DynamoDB TTL on `sweep_after`, which only terminal records
+  with a retention carry, rounded up, so TTL never deletes a lease or an
+  `UNKNOWN` record, or a record before its retention. `sweep()` deletes the
+  same records with a `Scan` and a conditional delete per item. `unresolved()`
+  reads a sparse index that holds only `UNKNOWN` records. `create_table=True`
+  creates the table, index and TTL setting; it is off by default.
+
+  Keys are limited to 512 characters (`max_key_length=`), what fits DynamoDB's
+  2048-byte key whatever the characters are. Not implemented: the ledger query,
+  which DynamoDB could answer only by scanning; it raises
+  `UnsupportedByStore`, as on Redis. CI runs the conformance suite against
+  DynamoDB Local 3.3.2.
+
 - **Prometheus metrics: `justonce.prometheus`.** `PrometheusHooks` counts
   each `Hooks` event (`justonce_duplicates_suppressed_total`,
   `justonce_legacy_duplicates_suppressed_total`,
@@ -472,6 +500,7 @@ conformance suite.
 [#42]: https://github.com/abhisheksharma2411/justonce/issues/42
 [#54]: https://github.com/abhisheksharma2411/justonce/issues/54
 [#55]: https://github.com/abhisheksharma2411/justonce/issues/55
+[#2]: https://github.com/abhisheksharma2411/justonce/issues/2
 [Unreleased]: https://github.com/abhisheksharma2411/justonce/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/abhisheksharma2411/justonce/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/abhisheksharma2411/justonce/releases/tag/v0.1.0
