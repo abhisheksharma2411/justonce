@@ -415,6 +415,55 @@ found stays `UNRESOLVED` rather than released, because Stripe's search can lag
 writes by up to an hour. Two intents for one key is an `ERROR` step with both
 ids, since the duplicate has already happened.
 
+### Adyen: the same key, and the webhook that settles it
+
+Adyen honours an `Idempotency-Key` on POST requests too, so the same forwarding
+works. Send the key as the payment's `reference` as well:
+
+```python
+from justonce.providers.adyen import AdyenWebhookReconciler, idempotency_key, reference
+
+@justonce.idempotent(key=lambda order: operation_key("charge", order.id))
+def charge(order):
+    result = adyen.checkout.payments_api.payments(
+        {"amount": {"value": order.total, "currency": "EUR"},
+         "reference": reference(), "merchantAccount": MERCHANT,
+         "paymentMethod": order.payment_method},
+        idempotency_key=idempotency_key(),
+    )
+    return {"pspReference": result.message["pspReference"],
+            "resultCode": result.message["resultCode"]}
+```
+
+Adyen limits the key to 64 characters, so a longer one is sent as a digest of
+itself, never truncated. **Adyen keeps keys for 7 to 14 days**, against
+justonce's 30, so resolve `UNKNOWN` records within the week.
+
+Adyen has no API to look a payment up by its reference, so there is nothing to
+search the way `StripeReconciler` does. What Adyen does send is a webhook for
+every authorisation, carrying the `reference` back as `merchantReference`,
+among the fields it signs. Store the webhook bodies your endpoint receives and
+reconcile from them:
+
+```python
+provider = AdyenWebhookReconciler(stored_bodies, hmac_key=ADYEN_HMAC_KEY,
+                                  namespace=engine.namespace)
+engine.apply_reconciliation(engine.plan_reconciliation(provider))
+```
+
+A successful `AUTHORISATION` completes the record. Only refusals release it:
+no money moved, and Adyen answers the retry with the same refusal while the
+key is in its window. No webhook leaves it `UNRESOLVED`. Two authorised
+payments for one key are an `ERROR` step with both `pspReference`s.
+
+**Every item is checked against the webhook's HMAC key first**, and one that
+does not verify is ignored and listed in `provider.rejected`. A forged refusal
+would otherwise release the key, and the retry would pay twice. Adyen's SDK
+helper, `is_valid_hmac_notification`, checks only the first item of a body;
+this checks each one. `event_codes=("REFUND",)` reconciles a refund instead of a
+payment. The recorded response leaves out `additionalData`, which holds the
+signature and can hold card details.
+
 ### What gets stored, and how to encrypt it
 
 **Say this part out loud, because the library used to not.** `complete()` stores
