@@ -356,7 +356,13 @@ class Store(Protocol):
         ...
 
     def unresolved(self, *, older_than: float | None = None, limit: int = 100) -> list[Record]:
-        """Records in `UNKNOWN`, oldest first — the reconciliation work list."""
+        """Records in `UNKNOWN`, oldest first — the reconciliation work list.
+
+        `older_than` is a point in time on the store's clock, not a window:
+        only records with `updated_at <= older_than`. `None` means the store's
+        own `now()`. `Idempotent.unresolved` takes a window in seconds and
+        passes `now() - window` here.
+        """
         ...
 
 

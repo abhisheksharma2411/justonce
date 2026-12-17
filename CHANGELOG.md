@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`--older-than` never matched anything.** `justonce unresolved --older-than
+  15m` and `justonce reconcile --older-than 15m` always came back empty. The CLI
+  and `Idempotent.unresolved` / `plan_reconciliation` pass a window in seconds
+  (900), but every store reads `older_than` as a point in time, so the query
+  was `updated_at <= 900`, a moment in January 1970. Reproduced: a record
+  `UNKNOWN` for two seconds was not listed with `--older-than 1s`, and was with
+  `time.time() - 1`. During an incident that reads as an empty reconciliation
+  queue.
+
+  The engine now converts the window once, to `store.now() - older_than`, on
+  the store's clock as leases and `abandoned()` are. The store contract is
+  unchanged and now documented: `Store.unresolved(older_than=)` is a point in
+  time. A negative window raises `ValueError`, and so does one over twenty
+  years, which is a timestamp passed where a window was meant.
+
+  **Breaking if you passed a timestamp to the engine.** Code that called
+  `engine.unresolved(older_than=time.time() - 900)` to work around this now
+  gets a `ValueError`; pass `older_than=900`. Calling a store directly is
+  unchanged.
+
+  The two tests that covered this checked only that a fresh record was hidden,
+  which an `--older-than` that hid everything also did; both now check that an
+  old record is listed. The conformance suite gains
+  `test_engine_older_than_is_a_window_measured_on_the_stores_clock` and
+  `test_unresolved_older_than_is_a_cutoff_on_the_stores_clock`, so every store
+  is checked through the engine as well as directly.
+
 - **On MySQL, `SQLAlchemyStore` treated keys that differ in case or accents as
   one key.** The key column was a `VARCHAR`, so it compared under the table's
   collation, and MySQL's default (`utf8mb4_0900_ai_ci`) is case- and

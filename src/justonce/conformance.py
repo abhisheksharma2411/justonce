@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, cast
 
+from .core import Idempotent
 from .errors import KeyTooLongError
 from .stores.base import QueryableStore, Record, State, Store
 
@@ -182,6 +183,46 @@ class StoreConformanceTests:
             time.sleep(0.02)
         keys = [r.key for r in store.unresolved(older_than=time.time() + 1, limit=2)]
         assert keys == ["k0", "k1"], f"expected the two oldest, oldest first; got {keys}"
+
+    def test_unresolved_older_than_is_a_cutoff_on_the_stores_clock(self) -> None:
+        """The store reads `older_than` as a point in time, not a window.
+
+        `updated_at <= older_than`, both on the store's clock. The engine turns
+        an operator's "older than 15 minutes" into that point; a store that
+        read it as a window would make the engine's conversion wrong instead.
+        """
+        store = self.make_store()
+        store.claim("k", "h", TTL)
+        store.mark_unknown("k")
+        time.sleep(0.05)
+        now = store.now()
+        assert [r.key for r in store.unresolved(older_than=now)] == ["k"], (
+            "a record written before the cutoff was not listed"
+        )
+        assert store.unresolved(older_than=now - 3600) == [], (
+            "a record written after the cutoff was listed"
+        )
+
+    def test_engine_older_than_is_a_window_measured_on_the_stores_clock(self) -> None:
+        """`Idempotent.unresolved(older_than=900)` means "UNKNOWN for 15 minutes".
+
+        It is what `justonce unresolved --older-than 15m` and
+        `justonce reconcile --older-than 15m` pass. Handed to the store as-is,
+        900 reads as a timestamp in January 1970, so nothing was ever listed
+        and every reconciliation run reported an empty queue.
+        """
+        store = self.make_store()
+        engine = Idempotent(store)
+        store.claim("k", "h", TTL)
+        store.mark_unknown("k")
+        time.sleep(0.05)
+        assert [r.key for r in engine.unresolved(older_than=0.01)] == ["k"], (
+            "a record UNKNOWN for longer than the window was not listed: the "
+            "window was read as a timestamp"
+        )
+        assert engine.unresolved(older_than=3600) == [], (
+            "a record UNKNOWN for well under the window was listed"
+        )
 
     # -- reclaim ------------------------------------------------------------
 
