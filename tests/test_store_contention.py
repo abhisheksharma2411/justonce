@@ -54,6 +54,9 @@ HELD = (
     "({key}, state, request_hash, attempts, created_at, updated_at, expires_at) "
     f"VALUES ('k', 'in_progress', '{HASH}', 1, 1, 1, 9000000000)"
 )
+LAPSED = HELD.replace("9000000000", "2")
+#: Lets an insert see that the key is taken, and makes an update wait.
+SHARE = "SELECT 1 FROM justonce_keys WHERE {key} = 'k' FOR SHARE"
 
 
 def fail_open(store: Any) -> Idempotent:
@@ -391,6 +394,25 @@ class TestMySQL:
             execute(mysql, "UNLOCK TABLES")
             execute(mysql, f"SET GLOBAL lock_wait_timeout = {int(timeout)}")
 
+    def test_a_lapsed_lease_somebody_has_locked(self, name: str, mysql: Any) -> None:
+        """The insert is answered at once. It is the takeover that has to wait."""
+        (timeout,) = execute(mysql, "SELECT @@GLOBAL.innodb_lock_wait_timeout")
+        execute(mysql, "SET GLOBAL innodb_lock_wait_timeout = 1")
+        try:
+            store = mysql_store(name)
+            if name == "django":
+                connections["mysql"].close()
+            execute(mysql, LAPSED.format(key="`key`"))
+            mysql.commit()
+            execute(mysql, SHARE.format(key="`key`"))
+            with pytest.raises(StoreBusyError, match="1205"):
+                fail_open(store).run("k", lambda: pytest.fail("ran without the lease"))
+            mysql.rollback()
+            assert fail_open(store).run("k", lambda: "ran").guarded
+        finally:
+            mysql.rollback()
+            execute(mysql, f"SET GLOBAL innodb_lock_wait_timeout = {int(timeout)}")
+
     def test_under_load_no_two_runs_overlap(self, name: str) -> None:
         """Counted in effects, not seconds: a slow machine only takes longer."""
         store = mysql_store(name)
@@ -458,6 +480,17 @@ class TestPostgres:
         holder.execute(HELD.format(key="key"))
         with pytest.raises(StoreBusyError):
             fail_open(store).run("k", lambda: pytest.fail("ran beside the holder"))
+
+    @pytest.mark.parametrize("name", ["postgres", "sqlalchemy"])
+    def test_a_lapsed_lease_somebody_has_locked(self, name: str, holder: Any) -> None:
+        store = self.store(name, "-c lock_timeout=300")
+        holder.execute(LAPSED.format(key="key"))
+        holder.commit()
+        holder.execute(SHARE.format(key="key"))
+        with pytest.raises(StoreBusyError):
+            fail_open(store).run("k", lambda: pytest.fail("ran without the lease"))
+        holder.rollback()
+        assert fail_open(store).run("k", lambda: "ran").guarded
 
     @pytest.mark.parametrize("held", [True, False], ids=["lost", "won"])
     @pytest.mark.parametrize("name", ["postgres", "sqlalchemy"])
