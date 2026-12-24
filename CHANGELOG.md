@@ -122,6 +122,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Razorpay adapter: `justonce.providers.razorpay`** ([#19]). Razorpay has a
+  different idempotency header for payouts, refunds and direct transfers, and
+  none for anything else, so `headers(operation)` returns the right one and
+  raises `UnsupportedOperationError` where Razorpay would ignore it. The key is
+  sent as a 36-character digest, since Razorpay refuses the `:` in every
+  justonce key; `reference()` is the same value, for a payout's `reference_id`
+  or a refund's `receipt`.
+
+  `RazorpayPayoutReconciler` resolves `UNKNOWN` payouts from the payouts API and
+  `RazorpayWebhookReconciler` resolves payouts and refunds from stored webhooks,
+  checking each signature against the raw body first. `processed` completes the
+  record; `failed`, `reversed`, `rejected` and `cancelled` release it; anything
+  else, or nothing found, leaves it. Webhooks can arrive in any order, so a
+  `reversed` payout wins over `processed` whichever came first. Razorpay does
+  not document how long it keeps a key, so resolve `UNKNOWN` records promptly.
+
 - **Adyen adapter: `justonce.providers.adyen`** ([#18]). `idempotency_key()`
   forwards the running effect's key as Adyen's `Idempotency-Key`, so a retry
   after a lost response gets the first payment back instead of making a second.
@@ -522,6 +538,7 @@ conformance suite.
 [#55]: https://github.com/abhisheksharma2411/justonce/issues/55
 [#2]: https://github.com/abhisheksharma2411/justonce/issues/2
 [#18]: https://github.com/abhisheksharma2411/justonce/issues/18
+[#19]: https://github.com/abhisheksharma2411/justonce/issues/19
 [Unreleased]: https://github.com/abhisheksharma2411/justonce/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/abhisheksharma2411/justonce/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/abhisheksharma2411/justonce/releases/tag/v0.1.0

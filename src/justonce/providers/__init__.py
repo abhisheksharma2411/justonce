@@ -6,6 +6,8 @@ question for that provider: "did this key's effect happen?"
 
 `justonce.providers.stripe` asks Stripe's search. `justonce.providers.adyen`
 answers from Adyen's signed webhooks, since Adyen has no search to ask.
+`justonce.providers.razorpay` does either, and refuses the operations Razorpay
+has no idempotency for.
 """
 
 from __future__ import annotations
