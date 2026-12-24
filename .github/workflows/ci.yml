@@ -103,6 +103,28 @@ jobs:
           JUSTONCE_TEST_DYNAMODB_URL: http://localhost:8000
         run: pytest -q --cov=justonce --cov-report=term-missing
 
+  # On its own because Airflow pins hundreds of packages, SQLAlchemy among them,
+  # to versions the main job does not use. Airflow 2 and 3 are both here since
+  # the API the integration reads moved between them.
+  airflow:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        airflow: ["2.11.2", "3.4.1"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: >-
+          pip install "apache-airflow==${{ matrix.airflow }}" --constraint
+          "https://raw.githubusercontent.com/apache/airflow/constraints-${{ matrix.airflow }}/constraints-3.12.txt"
+      - run: pip install --no-deps -e . && pip install pytest pytest-asyncio
+      # Without the import, a broken install would skip every test and pass.
+      - run: python -c "import airflow; print(airflow.__version__)"
+      - run: pytest tests/test_airflow_integration.py
+
   types:
     runs-on: ubuntu-latest
     steps:

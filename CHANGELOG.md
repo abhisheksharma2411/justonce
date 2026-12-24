@@ -122,6 +122,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Airflow integration: `justonce.integrations.airflow`** ([#16]).
+  `@idempotent_task`, placed under `@task`, runs a task's body once per dag,
+  task, map index and logical date, so clearing a run does not pay twice. Runs
+  with no logical date, which Airflow 3 gives a manual or asset-triggered run,
+  are keyed on the run id; keyed on the missing date, every one after the first
+  would have been skipped.
+
+  A re-run returns the first run's value, which restores the XCom that clearing
+  deleted. The Airflow context is left out of the payload check, since `ti`
+  changes on every try, and a re-run with a changed argument is refused. The
+  lease comes from the task's `execution_timeout`. `engine=` accepts a function,
+  so parsing the DAG file opens no connection. CI runs it on Airflow 2.11 and
+  3.4.
+
 - **Razorpay adapter: `justonce.providers.razorpay`** ([#19]). Razorpay has a
   different idempotency header for payouts, refunds and direct transfers, and
   none for anything else, so `headers(operation)` returns the right one and
@@ -539,6 +553,7 @@ conformance suite.
 [#2]: https://github.com/abhisheksharma2411/justonce/issues/2
 [#18]: https://github.com/abhisheksharma2411/justonce/issues/18
 [#19]: https://github.com/abhisheksharma2411/justonce/issues/19
+[#16]: https://github.com/abhisheksharma2411/justonce/issues/16
 [Unreleased]: https://github.com/abhisheksharma2411/justonce/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/abhisheksharma2411/justonce/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/abhisheksharma2411/justonce/releases/tag/v0.1.0

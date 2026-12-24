@@ -119,7 +119,7 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [[tool.mypy.overrides]]
-module = ["django.*", "celery.*", "flask_login.*", "pymysql.*", "boto3.*", "botocore.*"]
+module = ["django.*", "celery.*", "flask_login.*", "pymysql.*", "boto3.*", "botocore.*", "airflow.*"]
 ignore_missing_imports = true
 
 [tool.mypy]
