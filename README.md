@@ -1065,6 +1065,53 @@ the engine set by `configure_async`. Decorator order with `@rq.decorators.job`
 does not matter, because RQ imports the job by name and gets the wrapper either
 way.
 
+## Airflow: tasks that are cleared and run again
+
+Clearing a run is how you recover it in Airflow, and every task in it runs
+again, including the one that already paid people. Put `idempotent_task` under
+`@task`:
+
+```python
+from airflow.sdk import dag, task
+from justonce.integrations.airflow import idempotent_task
+
+def engine():
+    return Idempotent(PostgresStore(os.environ["JUSTONCE_DSN"]))
+
+@task(retries=3, execution_timeout=timedelta(minutes=10))
+@idempotent_task(engine=engine)
+def pay_suppliers(batch_id):
+    return provider.pay(batch_id)
+```
+
+The key is the dag, the task, the map index and the **logical date**, so a
+re-run of Monday's work on Wednesday is still Monday's, and Tuesday's run is its
+own. Airflow 3 gives a manual or asset-triggered run no logical date, so those
+use the run id, which clearing keeps. To pay an order once however many runs
+include it, pass `key=lambda order: operation_key("charge", order)`. Do that for
+a mapped task whose list can change order too, since the map index is only a
+position.
+
+A re-run returns the first run's value, so the XCom that clearing deleted is
+there again for the tasks downstream. If an upstream task now computes a
+different amount, the re-run fails with `KeyReuseError` rather than reporting
+the old payment as the new one. The Airflow context (`ti`, `run_id`, …) is left
+out of that comparison.
+
+`engine=` takes a function because Airflow imports a DAG file again and again to
+parse it, and a store opened at the top would connect every time.
+
+**The lease comes from `execution_timeout`**, plus a minute. If a worker dies
+while paying, retries fail with `OperationInFlightError` until the lease runs
+out, because the first attempt's fate is unknown. Set `retries` and
+`retry_delay` to last longer than that. A task with no `execution_timeout` gets
+the engine's 15 minutes, so give a longer one `ttl_seconds`.
+
+Works on Airflow 2 and 3, and with `PythonOperator`. Not for `async def` tasks,
+or for `@task.virtualenv`, `@task.docker` and others that run the body in a
+different interpreter. Airflow isn't an extra here: install it with its own
+constraints file, as its docs say.
+
 ## AWS Lambda: invocations that repeat by design
 
 Lambda retries a failed invocation on its own, and every source in front of it
@@ -1159,7 +1206,7 @@ in-flight (409) paths.
 The core is small on purpose. Most of the value is at the edges, and that's where help is most useful:
 
 - **A store for your database** — MySQL, DynamoDB, MongoDB, Redis, Spanner, D1. The contract is six methods, and [`justonce.conformance`](src/justonce/conformance.py) is an executable version of it. If your store passes the suite, it's correct by this project's definition.
-- **A framework integration** — Airflow, or anything else with its own redelivery story. Celery, Dramatiq, RQ, Flask, Django views, ASGI and AWS Lambda are done.
+- **A framework integration** — anything with its own redelivery story. Airflow, Celery, Dramatiq, RQ, Flask, Django views, ASGI and AWS Lambda are done.
 - **A provider adapter** — map `justonce` keys onto PayPal, Braintree or Twilio native idempotency, so both sides agree on identity. Adyen, Razorpay and [Stripe](src/justonce/providers/stripe.py) are done; Stripe is the pattern to copy.
 
 Adding a store is genuinely one file plus one conformance class. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [good first issues](https://github.com/abhisheksharma2411/justonce/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).

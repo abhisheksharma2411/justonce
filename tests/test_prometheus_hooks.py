@@ -132,7 +132,9 @@ def test_no_key_ever_reaches_a_label(registry):
     engine.run("charge:customer-4242", lambda: "ch_1")
     engine.run("charge:customer-4242", lambda: "ch_1")
 
-    assert "4242" not in prometheus_client.generate_latest(registry).decode()
+    # Not the digits alone: the scrape holds `_created` timestamps, and one of
+    # them contains "4242" about once in 400 runs.
+    assert "customer-" not in prometheus_client.generate_latest(registry).decode()
 
 
 def test_the_prefix_names_the_metrics(registry):
