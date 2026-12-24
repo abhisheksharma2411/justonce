@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exclusive one, and InnoDB rolls one back as a deadlock (error 1213). That
   surfaced as `StoreError`, which `FAIL_OPEN` reads as an outage. With 12 callers
   on one key whose effect keeps failing, `MySQLStore`, `SQLAlchemyStore` and
-  `DjangoStore` ran 40% to 83% of effects beside another run of the same key.
+  `DjangoStore` ran 38% to 73% of effects beside another run of the same key.
 
   The same happened, less often, for a MySQL lock wait timeout (1205), a Postgres
   deadlock, serialization failure or `lock_timeout` (`40P01`, `40001`, `55P03`),
