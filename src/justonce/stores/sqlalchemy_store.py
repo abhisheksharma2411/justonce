@@ -477,6 +477,46 @@ class SQLAlchemyStore:
             params,
         )
 
+    def complete_unknown(
+        self,
+        key: str,
+        response: Any,
+        *,
+        updated_at: float,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        expiry = "NULL" if retention_seconds is None else "{now} + :retention"
+        params: dict[str, Any] = {
+            "key": key,
+            "state": State.SUCCEEDED.value,
+            "response": json.dumps(response),
+            "unknown": State.UNKNOWN.value,
+            "seen": updated_at,
+        }
+        if retention_seconds is not None:
+            params["retention"] = float(retention_seconds)
+        result = self._execute(
+            self._sql(
+                "UPDATE justonce_keys SET state = :state, response = :response, "
+                f"updated_at = {{now}}, expires_at = {expiry} "
+                "WHERE {key} = :key AND state = :unknown AND updated_at = :seen"
+            ),
+            params,
+        )
+        return result.rowcount == 1
+
+    def release_unknown(self, key: str, *, updated_at: float) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        result = self._execute(
+            self._sql(
+                "DELETE FROM justonce_keys "
+                "WHERE {key} = :key AND state = :unknown AND updated_at = :seen"
+            ),
+            {"key": key, "unknown": State.UNKNOWN.value, "seen": updated_at},
+        )
+        return result.rowcount == 1
+
     def mark_unknown(self, key: str) -> None:
         """Record that the outcome was never learned. See the base protocol.
 

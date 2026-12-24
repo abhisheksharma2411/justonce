@@ -613,21 +613,30 @@ support), the answer comes from a person. `resolve` records it:
 ```sh
 justonce resolve --engine myapp.idempotency:engine charge:order_991 \
     --applied --response '{"id": "ch_3Px"}'
-# charge:order_991   complete   applied
-# dry run: nothing written. Pass --apply to carry this out.
+# charge:order_991   complete   applied   seen=1798097333.123456
+# dry run: nothing written. To carry this out, repeat it with --apply --seen 1798097333.123456
 ```
 
-It prints the plan and writes nothing until `--apply` is passed. `--applied`
-completes the record, and the next retry gets the `--response` (JSON) back
-instead of running the effect. `--not-applied` releases it, so the next retry
-runs the effect. Only an `UNKNOWN` record can be resolved: a key that
-succeeded, is still in flight or does not exist exits 1 with the reason. If
-the record changes between the plan and `--apply`, it is left alone and
-reported as stale. `engine.plan_resolution(key, "applied", response)` is the
-same thing in Python, and its plan goes to `apply_reconciliation` like any
-other.
+`--applied` completes the record, and a retry gets the `--response` back instead
+of running the effect. Give exactly what the effect would have returned; without
+it a retry gets `None`. `--not-applied` releases the key, and **the next retry
+runs the effect**. Be sure before you use it: the engine writes `UNKNOWN` after
+the effect returned, when it could not store the outcome, so the usual answer is
+`--applied` and a wrong `--not-applied` is a second payment.
 
-One kind of record neither command lists. A worker killed mid-effect (OOM,
+Nothing is written without `--apply`. Only an `UNKNOWN` record can be resolved: a
+key that succeeded, is in flight or does not exist exits 1 with the reason. The
+write goes through only if the record is still the one that was read, so if
+someone else settled it and a retry is running, that retry's claim is left alone
+and the command exits 1. Pass the dry run's `--seen` value when you come back
+later: a key that was released, retried and is `UNKNOWN` again is a new attempt,
+and your answer was about the old one.
+
+`engine.plan_resolution(key, "applied", response)` is the same thing in Python.
+Its plan goes to `apply_reconciliation` like any other, and carries the same
+check.
+
+One kind of record `unresolved` does not list. A worker killed mid-effect (OOM,
 SIGKILL, a deploy) leaves its claim `IN_PROGRESS`, and nothing marks it
 `UNKNOWN`, because the process that would have is gone. A retry reclaims it once
 the lease runs out. If no retry ever comes, it stays there for good: not in

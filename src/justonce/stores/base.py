@@ -238,6 +238,44 @@ class LedgerQueryStore(Protocol):
 
 
 @runtime_checkable
+class ResolvableStore(Protocol):
+    """A store that can settle an ``UNKNOWN`` record only if it has not changed.
+
+    `complete` and `fail` write whatever state the record is in, which is right
+    for the process holding the claim and wrong for anyone answering later from
+    outside. Between an operator or an adapter reading ``UNKNOWN`` and writing
+    the answer, someone else can release the key and a retry can claim it. An
+    unconditional release then deletes that retry's live claim, and the next
+    one runs the effect beside it.
+
+    Each method is one atomic statement that matches the key, the ``UNKNOWN``
+    state and `updated_at`. The state alone is not enough: a key released,
+    retried and left ``UNKNOWN`` again is a different attempt, and an answer
+    about the first says nothing about the second.
+
+    Deliberately **not** part of `Store`, for the reason `BatchClaimStore`
+    gives. Every bundled store has it. For one that does not,
+    `Idempotent.apply_reconciliation` reads again just before it writes, which
+    narrows the window and does not close it.
+    """
+
+    def complete_unknown(
+        self,
+        key: str,
+        response: Any,
+        *,
+        updated_at: float,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """`complete`, if the record is still that ``UNKNOWN`` one. Whether it was."""
+        ...
+
+    def release_unknown(self, key: str, *, updated_at: float) -> bool:
+        """Release the key, if the record is still that ``UNKNOWN`` one. Whether it was."""
+        ...
+
+
+@runtime_checkable
 class Store(Protocol):
     """Persistence contract for claims and their outcomes.
 

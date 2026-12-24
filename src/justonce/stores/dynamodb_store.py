@@ -129,6 +129,10 @@ def _s(value: str) -> dict[str, str]:
     return {"S": value}
 
 
+#: Holds only for the ``UNKNOWN`` record last written at ``:seen``.
+_UNKNOWN_SINCE = "#state = :unknown AND updated_at = :seen"
+
+
 class _DynamoClock:
     """DynamoDB's clock, from ``Date`` headers, extrapolated monotonically.
 
@@ -326,13 +330,12 @@ class DynamoDBStore:
     def _key(self, key: str) -> dict[str, dict[str, str]]:
         return {"pk": _s(key)}
 
-    def _update(self, key: str, **kwargs: Any) -> Any:
+    def _update(self, key: str, condition: str = "attribute_exists(pk)", **kwargs: Any) -> Any:
         """An `UpdateItem` on an existing record. A missing record is a no-op.
 
         `UPDATE ... WHERE key = %s` matches nothing for a key that is not there,
         and these updates must not create one either.
         """
-        condition = "attribute_exists(pk)"
         try:
             return self._call(
                 "update_item",
@@ -430,8 +433,13 @@ class DynamoDBStore:
             raise StoreError(f"dynamodb release failed for {key!r}: {exc}") from exc
 
     def _terminal(
-        self, key: str, state: State, response: Any, retention_seconds: float | None
-    ) -> None:
+        self,
+        key: str,
+        state: State,
+        response: Any,
+        retention_seconds: float | None,
+        unknown_since: float | None = None,
+    ) -> bool:
         # `expires_at` is rewritten, never left alone: a terminal record still
         # holding its claim lease would be swept one claim-TTL after it was
         # written, whatever retention says.
@@ -455,12 +463,51 @@ class DynamoDBStore:
             values[":expires"] = _n(expires)
             # Rounded up: TTL must never delete a record before its retention.
             values[":sweep_after"] = {"N": str(math.ceil(expires))}
-        self._update(
+        condition = "attribute_exists(pk)"
+        if unknown_since is not None:
+            condition = _UNKNOWN_SINCE
+            values.update({":unknown": _s(State.UNKNOWN.value), ":seen": _n(unknown_since)})
+        updated = self._update(
             key,
+            condition,
             UpdateExpression=f"SET {', '.join(sets)} REMOVE {', '.join(removes)}",
             ExpressionAttributeNames=names,
             ExpressionAttributeValues=values,
         )
+        return updated is not None
+
+    def complete_unknown(
+        self,
+        key: str,
+        response: Any,
+        *,
+        updated_at: float,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        return self._terminal(
+            key, State.SUCCEEDED, response, retention_seconds, unknown_since=updated_at
+        )
+
+    def release_unknown(self, key: str, *, updated_at: float) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        try:
+            self._call(
+                "delete_item",
+                TableName=self.table_name,
+                Key=self._key(key),
+                ConditionExpression=_UNKNOWN_SINCE,
+                ExpressionAttributeNames={"#state": "state"},
+                ExpressionAttributeValues={
+                    ":unknown": _s(State.UNKNOWN.value),
+                    ":seen": _n(updated_at),
+                },
+            )
+        except ClientError as exc:
+            if _code(exc) == "ConditionalCheckFailedException":
+                return False
+            raise StoreError(f"dynamodb release failed for {key!r}: {exc}") from exc
+        return True
 
     def mark_unknown(self, key: str) -> None:
         self._update(

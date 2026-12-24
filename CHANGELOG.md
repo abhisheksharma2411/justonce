@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Applying a reconciliation plan could release a retry that was running.**
+  `apply_reconciliation` read the record and then wrote without a condition. If
+  someone else released the key and a retry claimed it in between, the write
+  deleted the retry's live claim, and the next retry ran the effect beside it.
+  Reproduced on Postgres, MySQL and Redis with four resolvers and eight retries:
+  the effect ran more than once in 33, 12 and 25 of 100 rounds. The check and the
+  write are now one atomic statement on every bundled store. The record must also
+  not have been written since the plan read it, so a plan no longer settles a
+  later attempt that is `UNKNOWN` again. Such records are counted in
+  `Applied.stale`. If you subclass a bundled store and override `complete` or
+  `fail`, override `complete_unknown` and `release_unknown` as well:
+  reconciliation calls those now.
+
+  The response in a plan also skipped the engine's `codec`, so with an
+  encrypting codec it was stored in the clear and the next retry raised
+  `ResponseDecodeError`; and `store_response=False` stored it anyway. Both are
+  honoured now.
+
 - **`--older-than` never matched anything.** `justonce unresolved --older-than
   15m` and `justonce reconcile --older-than 15m` always came back empty. The CLI
   and `Idempotent.unresolved` / `plan_reconciliation` pass a window in seconds
@@ -123,13 +141,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **`justonce resolve`: settle an `UNKNOWN` record by hand.** When no adapter
-  can ask the provider, an operator who checked can now record the answer:
-  `--applied` completes the record (with an optional JSON `--response` that
-  retries get back), `--not-applied` releases it so the next retry runs the
-  effect. It is a dry run unless `--apply` is passed, refuses any record that
-  is not `UNKNOWN` (exit 1), and leaves a record alone if it changed between
-  plan and apply. In Python it is `Idempotent.plan_resolution()`, which
-  returns a normal reconciliation plan for `apply_reconciliation()`.
+  can ask the provider, an operator who checked can record the answer.
+  `--applied` completes the record, with an optional JSON `--response` that a
+  retry gets back. `--not-applied` releases it, so the next retry runs the
+  effect. It is a dry run unless `--apply` is passed, and refuses any record that
+  is not `UNKNOWN` (exit 1). The dry run prints a `--seen` value; passing it back
+  refuses an answer about an attempt that has since been retried. In Python it is
+  `Idempotent.plan_resolution()`, which returns a plan for
+  `apply_reconciliation()`.
+
+- **`ResolvableStore`**: an optional store protocol, `complete_unknown` and
+  `release_unknown`, that settles a record in one atomic statement only if it is
+  still the `UNKNOWN` one that was read. Every bundled store has it, and the
+  conformance suite tests it on any store that does.
 
 - **Airflow integration: `justonce.integrations.airflow`** ([#16]).
   `@idempotent_task`, placed under `@task`, runs a task's body once per dag,

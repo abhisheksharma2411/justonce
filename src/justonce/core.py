@@ -43,8 +43,8 @@ from .machine import (
 )
 from .migration import LegacyLookup, Prior, as_prior
 from .namespacing import belongs, check_namespace, scoped, unscoped
-from .reconcile import Action, Applied, Outcome, Plan, ReconciliationProvider, build_plan
-from .stores.base import Claim, Record, State, Store
+from .reconcile import Action, Applied, Outcome, Plan, ReconciliationProvider, Step, build_plan
+from .stores.base import Claim, Record, ResolvableStore, State, Store
 
 T = TypeVar("T")
 
@@ -554,36 +554,42 @@ class Idempotent:
 
         Reconciliation leaves a record in ``UNKNOWN`` when no adapter can say
         what happened, "for a human or a later run". This is the human's half:
-        someone checked the provider's dashboard and knows whether the effect
-        landed. Carry the plan out with `apply_reconciliation`, which re-reads
-        the record before it writes, as it does for a provider's plan.
+        someone checked the provider and knows whether the effect landed. Carry
+        the plan out with `apply_reconciliation`, which writes only if the
+        record is still the one this read.
 
-        `outcome` is ``APPLIED`` or ``NOT_APPLIED``. ``APPLIED`` completes the
-        record, and `response` is what later replays of the key return, so give
-        the response the effect would have returned (a charge id, say).
-        ``NOT_APPLIED`` releases the key, so the next retry runs the effect.
+        ``APPLIED`` completes the record, and `response` is what a retry gets
+        back, so give exactly what the effect would have returned. Left out, a
+        retry gets `None`. ``NOT_APPLIED`` releases the key, and **the next
+        retry runs the effect**.
 
-        Only an ``UNKNOWN`` record can be resolved. A completed record already
-        holds a fact, and one in progress is still owned by the process running
-        it; writing an operator's answer over either would replace what
-        happened with what someone believed happened.
+        Be slow to answer ``NOT_APPLIED``. The engine writes ``UNKNOWN`` when
+        the effect returned and its outcome could not be stored, so the usual
+        answer is ``APPLIED``, and a wrong ``NOT_APPLIED`` is a second payment.
 
         Raises:
             LookupError: there is no record for `key` in this namespace.
             ValueError: the record is not ``UNKNOWN``, `outcome` is
-                ``UNRESOLVED``, or `response` is given for ``NOT_APPLIED``.
+                ``UNRESOLVED``, or `response` is given for ``NOT_APPLIED`` or
+                to an engine with ``store_response=False``.
         """
         answer = Outcome(outcome)
         if answer is Outcome.UNRESOLVED:
-            raise ValueError("a resolution must be applied or not_applied; unresolved leaves it as it is")
-        if answer is Outcome.NOT_APPLIED and response is not None:
-            raise ValueError("only an applied outcome records a response")
+            raise ValueError("a resolution is applied or not_applied; unresolved changes nothing")
+        if response is not None:
+            if answer is Outcome.NOT_APPLIED:
+                raise ValueError("only an applied outcome records a response")
+            if not self.store_response:
+                raise ValueError(
+                    "this engine has store_response=False, so the response would be dropped"
+                )
         record = self.lookup(key)
         if record is None:
             raise LookupError(f"no record for {key!r}")
         if record.state is not State.UNKNOWN:
             raise ValueError(
-                f"{key!r} is {record.state.value}, not unknown: only an UNKNOWN record can be resolved"
+                f"{key!r} is {record.state.value}, not unknown: "
+                "only an UNKNOWN record can be resolved"
             )
 
         class _Answer:
@@ -593,21 +599,23 @@ class Idempotent:
         return build_plan([record], _Answer())
 
     def apply_reconciliation(self, plan: Plan) -> Applied:
-        """Carry out a plan built by `plan_reconciliation`.
+        """Carry out a plan from `plan_reconciliation` or `plan_resolution`.
 
-        **Each record is re-read immediately before it is written**, and skipped
-        if it is no longer `UNKNOWN`. Between planning and applying, the process
-        that originally owned the key may have come back and recorded the real
-        outcome, and overwriting that with one inferred from the provider would
-        replace a fact with a guess.
+        **A record is written only if it is still the one the plan read**:
+        ``UNKNOWN``, and not written since. Otherwise it is left alone and
+        listed in `Applied.stale`. Between planning and applying, someone else
+        may have released the key and a retry may be running the effect, and
+        releasing it again would let the next retry run it a second time. A key
+        that is ``UNKNOWN`` again after a retry is a new attempt, and the old
+        answer is not about it.
 
-        That re-read narrows the window; it does not close it. There is no
-        compare-and-set in the `Store` contract — `complete` and `fail` write
-        unconditionally — so a record that changes between the re-read and the
-        write is still overwritten. Closing it properly needs a conditional
-        write primitive, which would be a change to every store. Said plainly
-        here because "reconciliation is safe" is the kind of claim that gets
-        believed, and this one has a bound on it.
+        On every bundled store the check and the write are one atomic
+        statement (`justonce.stores.base.ResolvableStore`). On a store without
+        it, the record is read again just before the write, which narrows that
+        window and does not close it.
+
+        The response goes through the engine's codec, and is not stored with
+        ``store_response=False``, as for an effect that ran here.
 
         A write that raises is recorded and the run continues. Stopping on the
         first failure leaves the batch half-applied with no record of where it
@@ -618,28 +626,52 @@ class Idempotent:
         failed: list[tuple[str, str]] = []
 
         for step in plan.effective:
-            current = self.lookup(step.key)
-            if current is None or current.state is not State.UNKNOWN:
-                stale.append(step.key)
-                continue
-            stored = scoped(self.namespace, step.key)
             try:
-                if step.action is Action.COMPLETE:
-                    self.store.complete(
-                        stored, step.response, retention_seconds=self.retention_seconds
-                    )
-                    completed += 1
-                else:
-                    # Released, not burned. The provider says the effect never
-                    # landed, so the right outcome is that a retry may run it —
-                    # a terminal failure would mean "this will never happen",
-                    # which is a different and unrecoverable claim.
-                    self.store.fail(stored, terminal=False)
-                    released += 1
+                written = self._settle_unknown(step)
             except Exception as exc:
                 failed.append((step.key, f"{type(exc).__name__}: {exc}"))
+                continue
+            if not written:
+                stale.append(step.key)
+            elif step.action is Action.COMPLETE:
+                completed += 1
+            else:
+                released += 1
 
         return Applied(completed=completed, released=released, stale=stale, failed=failed)
+
+    def _settle_unknown(self, step: Step) -> bool:
+        """Write one step's answer. False if the record is no longer that one."""
+        current = self.lookup(step.key)
+        if current is None or current.state is not State.UNKNOWN:
+            return False
+        if step.updated_at is not None and current.updated_at != step.updated_at:
+            return False
+        stored = scoped(self.namespace, step.key)
+        conditional = isinstance(self.store, ResolvableStore) and current.updated_at is not None
+
+        if step.action is Action.RELEASE:
+            # Released, not burned. The effect never landed, so a retry may run
+            # it. A terminal failure would mean "this will never happen", which
+            # is a different and unrecoverable claim.
+            if conditional:
+                store = cast("ResolvableStore", self.store)
+                return store.release_unknown(stored, updated_at=cast(float, current.updated_at))
+            self.store.fail(stored, terminal=False)
+            return True
+
+        body = None
+        if step.response is not None and self.store_response:
+            body = self.codec.encode(step.response)
+        if conditional:
+            return cast("ResolvableStore", self.store).complete_unknown(
+                stored,
+                body,
+                updated_at=cast(float, current.updated_at),
+                retention_seconds=self.retention_seconds,
+            )
+        self.store.complete(stored, body, retention_seconds=self.retention_seconds)
+        return True
 
     # -- internals ----------------------------------------------------------
 

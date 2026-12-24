@@ -231,6 +231,33 @@ class MongoStore:
             return
         self._write("release", key, lambda: self._collection.delete_one({"_id": key}))
 
+    def complete_unknown(
+        self,
+        key: str,
+        response: Any,
+        *,
+        updated_at: float,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        written = self._terminal(
+            key, State.SUCCEEDED, response, retention_seconds, self._unknown_since(key, updated_at)
+        )
+        return bool(written.matched_count == 1)
+
+    def release_unknown(self, key: str, *, updated_at: float) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        result = self._write(
+            "release",
+            key,
+            lambda: self._collection.delete_one(self._unknown_since(key, updated_at)),
+        )
+        return bool(result.deleted_count == 1)
+
+    @staticmethod
+    def _unknown_since(key: str, updated_at: float) -> dict[str, Any]:
+        return {"_id": key, "state": State.UNKNOWN.value, "updated_at": updated_at}
+
     def mark_unknown(self, key: str) -> None:
         pipeline = [
             {
@@ -349,8 +376,13 @@ class MongoStore:
     # -- internals ----------------------------------------------------------
 
     def _terminal(
-        self, key: str, state: State, response: Any, retention_seconds: float | None
-    ) -> None:
+        self,
+        key: str,
+        state: State,
+        response: Any,
+        retention_seconds: float | None,
+        filter_: dict[str, Any] | None = None,
+    ) -> Any:
         # `expires_at` is replaced, never left alone: a terminal record still
         # holding its claim lease would be swept one claim-TTL after it was
         # written, whatever retention says.
@@ -370,14 +402,16 @@ class MongoStore:
                 }
             }
         ]
-        self._write(
-            state.value, key, lambda: self._collection.update_one({"_id": key}, pipeline)
+        return self._write(
+            state.value,
+            key,
+            lambda: self._collection.update_one(filter_ or {"_id": key}, pipeline),
         )
 
     @staticmethod
-    def _write(what: str, key: str, call: Any) -> None:
+    def _write(what: str, key: str, call: Any) -> Any:
         try:
-            call()
+            return call()
         except PyMongoError as exc:
             raise StoreError(f"mongo {what} failed for {key!r}: {exc}") from exc
 

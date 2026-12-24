@@ -20,9 +20,12 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import sys
 from collections.abc import Sequence
 from typing import Any
+
+from .errors import StoreError
 
 TARGET_HELP = "import path of the engine to sweep, as package.module:attribute"
 
@@ -274,26 +277,27 @@ def _reconcile(args: argparse.Namespace, out: Any) -> int:
 
 
 def _resolve(args: argparse.Namespace, out: Any) -> int:
-    import json
-
     from .reconcile import Outcome
+
+    def refuse(message: object, code: int) -> int:
+        print(f"justonce resolve: {message}", file=sys.stderr)
+        return code
 
     try:
         engine = load_engine(args.engine, requires=("plan_resolution", "apply_reconciliation"))
     except EngineLoadError as exc:
-        print(f"justonce resolve: {exc}", file=sys.stderr)
-        return 2
+        return refuse(exc, 2)
 
     response = None
     if args.response is not None:
         if not args.applied:
-            print("justonce resolve: --response goes with --applied", file=sys.stderr)
-            return 2
+            return refuse("--response goes with --applied", 2)
         try:
             response = json.loads(args.response)
+            # Python reads NaN and 1e999; a JSON column may not take them back.
+            json.dumps(response, allow_nan=False)
         except ValueError as exc:
-            print(f"justonce resolve: --response is not JSON: {exc}", file=sys.stderr)
-            return 2
+            return refuse(f"--response is not JSON: {exc}", 2)
 
     outcome = Outcome.APPLIED if args.applied else Outcome.NOT_APPLIED
     try:
@@ -301,13 +305,29 @@ def _resolve(args: argparse.Namespace, out: Any) -> int:
     except (LookupError, ValueError) as exc:
         # Exit 1, as inspect does for a missing key: the command worked and the
         # answer is "there is nothing here to resolve".
-        print(f"justonce resolve: {exc.args[0] if exc.args else exc}", file=sys.stderr)
-        return 1
-    for step in plan.steps:
-        print(f"{step.key}\t{step.action.value}\t{step.outcome.value if step.outcome else ''}", file=out)
+        return refuse(exc.args[0] if exc.args else exc, 1)
+    except StoreError as exc:
+        return refuse(exc, 2)
+
+    (step,) = plan.steps
+    if args.seen is not None and step.updated_at != args.seen:
+        return refuse(
+            f"{args.key!r} changed since you looked (seen {args.seen!r}, now "
+            f"{step.updated_at!r}). Your answer is about an earlier attempt; check again",
+            1,
+        )
+    print(f"{step.key}\t{step.action.value}\t{outcome.value}\tseen={step.updated_at!r}", file=out)
+    if args.applied and response is None:
+        print("no --response: a retry of this key will get None back", file=sys.stderr)
+    if args.not_applied:
+        print("the next retry of this key will run the effect", file=sys.stderr)
 
     if not args.apply:
-        print("dry run: nothing written. Pass --apply to carry this out.", file=sys.stderr)
+        print(
+            "dry run: nothing written. To carry this out, repeat it with "
+            f"--apply --seen {step.updated_at!r}",
+            file=sys.stderr,
+        )
         return 0
 
     result = engine.apply_reconciliation(plan)
@@ -339,7 +359,6 @@ def _at_least(minimum: int) -> Any:
 
 
 def _bench(args: argparse.Namespace, out: Any) -> int:
-    import json
 
     from .bench import NotBenchable, format_report, run_bench
 
@@ -486,10 +505,11 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "For a record no reconciliation adapter can settle: you checked the "
             "provider by hand and know whether the effect landed. --applied "
-            "completes the record (with --response, the JSON later replays "
-            "return); --not-applied releases the key so the next retry runs the "
-            "effect. Only an UNKNOWN record can be resolved. Writes NOTHING "
-            "unless --apply is passed."
+            "completes the record (with --response, the JSON a retry gets back); "
+            "--not-applied releases the key so the next retry RUNS THE EFFECT. "
+            "UNKNOWN is written after the effect returned, so --applied is the "
+            "usual answer. Only an UNKNOWN record can be resolved. Writes "
+            "NOTHING unless --apply is passed."
         ),
     )
     resolve.add_argument("--engine", required=True, help=TARGET_HELP)
@@ -500,7 +520,14 @@ def build_parser() -> argparse.ArgumentParser:
     resolve.add_argument(
         "--response",
         default=None,
-        help="with --applied: the JSON response that later replays of the key return",
+        help="with --applied: what the effect would have returned, as JSON",
+    )
+    resolve.add_argument(
+        "--seen",
+        type=float,
+        default=None,
+        help="the seen= value from the dry run. Refuses if the record was written "
+        "since, so an answer about one attempt is never applied to the next.",
     )
     resolve.add_argument(
         "--apply",

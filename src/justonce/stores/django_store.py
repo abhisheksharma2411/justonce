@@ -389,6 +389,29 @@ class DjangoStore:
         with self._conn.cursor() as cur:
             cur.execute(f"DELETE FROM {TABLE} WHERE {self._key_col} = %s", [key])
 
+    def complete_unknown(
+        self,
+        key: str,
+        response: Any,
+        *,
+        updated_at: float,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        return self._terminal(
+            key, State.SUCCEEDED, response, retention_seconds, unknown_since=updated_at
+        )
+
+    def release_unknown(self, key: str, *, updated_at: float) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        with self._conn.cursor() as cur:
+            cur.execute(
+                f"DELETE FROM {TABLE} WHERE {self._key_col} = %s "
+                "AND state = %s AND updated_at = %s",
+                [key, State.UNKNOWN.value, updated_at],
+            )
+            return bool(cur.rowcount == 1)
+
     def mark_unknown(self, key: str) -> None:
         with self._conn.cursor() as cur:
             cur.execute(
@@ -532,8 +555,13 @@ class DjangoStore:
         )
 
     def _terminal(
-        self, key: str, state: State, response: Any, retention_seconds: float | None = None
-    ) -> None:
+        self,
+        key: str,
+        state: State,
+        response: Any,
+        retention_seconds: float | None = None,
+        unknown_since: float | None = None,
+    ) -> bool:
         # `expires_at` is replaced, never left alone — see the note in the
         # SQLite store. A terminal record still holding its claim lease gets
         # swept one claim-TTL after it was written, whatever retention says.
@@ -546,12 +574,17 @@ class DjangoStore:
         if retention_seconds is not None:
             params.append(retention_seconds)
         params.append(key)
+        guard = ""
+        if unknown_since is not None:
+            guard = " AND state = %s AND updated_at = %s"
+            params += [State.UNKNOWN.value, unknown_since]
         with self._conn.cursor() as cur:
             cur.execute(
                 f"UPDATE {TABLE} SET state = %s, response = %s, updated_at = {now_sql}, "
-                f"expires_at = {expiry} WHERE {self._key_col} = %s",
+                f"expires_at = {expiry} WHERE {self._key_col} = %s{guard}",
                 params,
             )
+            return bool(cur.rowcount == 1)
 
     def _get(self, cur: Any, key: str) -> Record | None:
         cur.execute(
