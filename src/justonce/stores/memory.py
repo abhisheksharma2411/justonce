@@ -124,6 +124,28 @@ class MemoryStore:
         with self._lock:
             self._rows.pop(key, None)
 
+    def complete_unknown(
+        self,
+        key: str,
+        response: Any,
+        *,
+        updated_at: float,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        return self._set_terminal(
+            key, State.SUCCEEDED, response, retention_seconds, unknown_since=updated_at
+        )
+
+    def release_unknown(self, key: str, *, updated_at: float) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        with self._lock:
+            row = self._rows.get(key)
+            if row is None or not self._is_unknown_since(row, updated_at):
+                return False
+            del self._rows[key]
+            return True
+
     def mark_unknown(self, key: str) -> None:
         with self._lock:
             row = self._rows.get(key)
@@ -227,9 +249,18 @@ class MemoryStore:
 
     # -- internals ----------------------------------------------------------
 
+    @staticmethod
+    def _is_unknown_since(row: dict[str, Any], updated_at: float) -> bool:
+        return bool(row["state"] == State.UNKNOWN.value and row["updated_at"] == updated_at)
+
     def _set_terminal(
-        self, key: str, state: State, response: Any, retention_seconds: float | None
-    ) -> None:
+        self,
+        key: str,
+        state: State,
+        response: Any,
+        retention_seconds: float | None,
+        unknown_since: float | None = None,
+    ) -> bool:
         # `expires_at` is replaced, never left alone. Until it is, the row still
         # carries the *claim lease's* deadline, and `sweep` reads that field for
         # terminal records too — so a completed record would be deleted one
@@ -241,13 +272,16 @@ class MemoryStore:
         with self._lock:
             row = self._rows.get(key)
             if row is None:
-                return
+                return False
+            if unknown_since is not None and not self._is_unknown_since(row, unknown_since):
+                return False
             row.update(
                 state=state.value,
                 response=encoded,
                 updated_at=now,
                 expires_at=None if retention_seconds is None else now + retention_seconds,
             )
+            return True
 
     def _get(self, key: str) -> Record | None:
         row = self._rows.get(key)

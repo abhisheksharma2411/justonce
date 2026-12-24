@@ -146,8 +146,18 @@ return out
 """
 )
 
+#: Refuses unless the record is the ``UNKNOWN`` one last written at `seen`.
+#: Compared as numbers: Python and Lua do not spell the same float alike.
+_IS_UNKNOWN_SINCE = """
+local function is_unknown_since(rec, seen)
+  return redis.call('HGET', rec, 'state') == 'unknown'
+    and tonumber(redis.call('HGET', rec, 'updated_at')) == tonumber(seen)
+end
+"""
+
 #: KEYS: record, unknown index, terminal index.
-#: ARGV: key, state, response-or-sentinel, retention-or-sentinel.
+#: ARGV: key, state, response-or-sentinel, retention-or-sentinel,
+#: unknown-since-or-sentinel.
 #:
 #: `expires_at` is rewritten rather than left alone. A terminal record still
 #: carrying its claim lease would be swept one claim-TTL after it was written,
@@ -155,11 +165,15 @@ return out
 #: the effect again.
 _TERMINAL = (
     _NOW
+    + _IS_UNKNOWN_SINCE
     + """
 local rec, unknown_idx, terminal_idx = KEYS[1], KEYS[2], KEYS[3]
 local key, state, response, retention = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
 
 if redis.call('EXISTS', rec) == 0 then
+  return 0
+end
+if ARGV[5] ~= '' and not is_unknown_since(rec, ARGV[5]) then
   return 0
 end
 
@@ -187,14 +201,21 @@ return 1
 """
 )
 
-#: KEYS: record, unknown index, terminal index. ARGV: key.
-_RELEASE = """
+#: KEYS: record, unknown index, terminal index.
+#: ARGV: key, unknown-since-or-sentinel.
+_RELEASE = (
+    _IS_UNKNOWN_SINCE
+    + """
 local rec, unknown_idx, terminal_idx = KEYS[1], KEYS[2], KEYS[3]
+if ARGV[2] ~= '' and not is_unknown_since(rec, ARGV[2]) then
+  return 0
+end
 redis.call('DEL', rec)
 redis.call('ZREM', unknown_idx, ARGV[1])
 redis.call('ZREM', terminal_idx, ARGV[1])
 return 1
 """
+)
 
 #: KEYS: record, unknown index, terminal index. ARGV: key.
 _MARK_UNKNOWN = (
@@ -399,18 +420,45 @@ class RedisStore:
         if terminal:
             self._terminal(key, State.FAILED, None, retention_seconds)
             return
-        self._run(self._release_script, self._index_keys(key), [key])
+        self._run(self._release_script, self._index_keys(key), [key, _ABSENT])
 
     def _terminal(
-        self, key: str, state: State, response: Any, retention_seconds: float | None
-    ) -> None:
+        self,
+        key: str,
+        state: State,
+        response: Any,
+        retention_seconds: float | None,
+        unknown_since: float | None = None,
+    ) -> bool:
         encoded = json.dumps(response) if response is not None else _ABSENT
         retention = _ABSENT if retention_seconds is None else str(retention_seconds)
-        self._run(
+        seen = _ABSENT if unknown_since is None else repr(unknown_since)
+        written = self._run(
             self._terminal_script,
             self._index_keys(key),
-            [key, state.value, encoded, retention],
+            [key, state.value, encoded, retention, seen],
         )
+        return int(written) == 1
+
+    def complete_unknown(
+        self,
+        key: str,
+        response: Any,
+        *,
+        updated_at: float,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        return self._terminal(
+            key, State.SUCCEEDED, response, retention_seconds, unknown_since=updated_at
+        )
+
+    def release_unknown(self, key: str, *, updated_at: float) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        released = self._run(
+            self._release_script, self._index_keys(key), [key, repr(updated_at)]
+        )
+        return int(released) == 1
 
     def mark_unknown(self, key: str) -> None:
         self._run(self._mark_unknown_script, self._index_keys(key), [key])

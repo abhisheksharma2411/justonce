@@ -216,6 +216,28 @@ class SqliteStore:
         with self._lock:
             self._conn.execute("DELETE FROM justonce_keys WHERE key = ?", (key,))
 
+    def complete_unknown(
+        self,
+        key: str,
+        response: Any,
+        *,
+        updated_at: float,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        return self._set_terminal(
+            key, State.SUCCEEDED, response, retention_seconds, unknown_since=updated_at
+        )
+
+    def release_unknown(self, key: str, *, updated_at: float) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM justonce_keys WHERE key = ? AND state = ? AND updated_at = ?",
+                (key, State.UNKNOWN.value, updated_at),
+            )
+        return cur.rowcount == 1
+
     def mark_unknown(self, key: str) -> None:
         with self._lock:
             self._conn.execute(
@@ -349,8 +371,13 @@ class SqliteStore:
     # -- internals ----------------------------------------------------------
 
     def _set_terminal(
-        self, key: str, state: State, response: Any, retention_seconds: float | None = None
-    ) -> None:
+        self,
+        key: str,
+        state: State,
+        response: Any,
+        retention_seconds: float | None = None,
+        unknown_since: float | None = None,
+    ) -> bool:
         # `expires_at` is replaced, never left alone. Until it is, the row still
         # carries the *claim lease's* deadline, and `sweep` reads that column
         # for terminal records too — so a completed record would be deleted one
@@ -361,15 +388,20 @@ class SqliteStore:
         if retention_seconds is not None:
             params.append(retention_seconds)
         params.append(key)
+        guard = ""
+        if unknown_since is not None:
+            guard = "AND state = ? AND updated_at = ?"
+            params += [State.UNKNOWN.value, unknown_since]
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 f"""
                 UPDATE justonce_keys
                    SET state = ?, response = ?, updated_at = {_NOW}, expires_at = {expiry}
-                 WHERE key = ?
+                 WHERE key = ? {guard}
                 """,
                 params,
             )
+        return cur.rowcount == 1
 
     def _get(self, key: str) -> Record | None:
         row = self._conn.execute(

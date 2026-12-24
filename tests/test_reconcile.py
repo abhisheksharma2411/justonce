@@ -142,16 +142,16 @@ def test_a_failing_write_is_reported_and_the_run_continues(engine):
     })
     plan = engine.plan_reconciliation(provider)
 
-    real = engine.store.complete
+    real = engine.store.complete_unknown
 
     def fail_on_a(key, response, **kwargs):
         if key == "a":
             raise RuntimeError("write failed")
         return real(key, response, **kwargs)
 
-    engine.store.complete = fail_on_a  # type: ignore[method-assign]
+    engine.store.complete_unknown = fail_on_a  # type: ignore[method-assign]
     result = engine.apply_reconciliation(plan)
-    engine.store.complete = real  # type: ignore[method-assign]
+    engine.store.complete_unknown = real  # type: ignore[method-assign]
 
     assert result.completed == 1, "b must still have been written"
     assert [key for key, _ in result.failed] == ["a"]

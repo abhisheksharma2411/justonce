@@ -24,7 +24,7 @@ from typing import Any, cast
 
 from .core import Idempotent
 from .errors import KeyTooLongError
-from .stores.base import QueryableStore, Record, State, Store
+from .stores.base import QueryableStore, Record, ResolvableStore, State, Store
 
 TTL = 60.0
 
@@ -446,6 +446,101 @@ class StoreConformanceTests:
             f"store accepted a {limit + 1}-character key with a declared limit "
             f"of {limit}; it will truncate and collide"
         )
+
+    # -- settling an UNKNOWN record from outside, for stores that opt in ------
+
+    def _resolvable(self, store: Store) -> ResolvableStore:
+        """Skip on a store without `ResolvableStore`, which is optional."""
+        if not isinstance(store, ResolvableStore):
+            try:
+                import pytest
+            except ImportError:  # pragma: no cover - only without pytest
+                return cast(ResolvableStore, store)
+            pytest.skip(f"{type(store).__name__} does not implement ResolvableStore")
+        return store
+
+    @staticmethod
+    def _unknown_since(store: Store, key: str = "k") -> float:
+        store.claim(key, "h", TTL)
+        store.mark_unknown(key)
+        written = _found(store.lookup(key)).updated_at
+        assert written is not None
+        return written
+
+    def test_complete_unknown_settles_the_record_that_was_read(self) -> None:
+        store = self.make_store()
+        settle = self._resolvable(store)
+        seen = self._unknown_since(store)
+        assert settle.complete_unknown("k", {"id": 1}, updated_at=seen, retention_seconds=TTL)
+        record = _found(store.lookup("k"))
+        assert (record.state, record.response) == (State.SUCCEEDED, {"id": 1})
+        assert record.expires_at is not None and record.expires_at > store.now()
+        assert store.unresolved(older_than=store.now() + 10) == []
+
+    def test_release_unknown_frees_the_key(self) -> None:
+        store = self.make_store()
+        settle = self._resolvable(store)
+        assert settle.release_unknown("k", updated_at=self._unknown_since(store))
+        assert store.lookup("k") is None
+        assert store.unresolved(older_than=store.now() + 10) == []
+        assert store.claim("k", "h", TTL).won
+
+    def test_a_retrys_live_claim_is_never_settled_from_outside(self) -> None:
+        """Released here, the retry's effect runs beside the next one."""
+        store = self.make_store()
+        settle = self._resolvable(store)
+        seen = self._unknown_since(store)
+        store.fail("k", terminal=False)
+        store.claim("k", "h", TTL)
+        claimed = _found(store.lookup("k"))
+        for written in (seen, claimed.updated_at):
+            assert written is not None
+            assert not settle.release_unknown("k", updated_at=written)
+            assert not settle.complete_unknown("k", None, updated_at=written)
+        assert store.lookup("k") == claimed
+
+    def test_an_answer_about_one_attempt_does_not_settle_the_next(self) -> None:
+        store = self.make_store()
+        settle = self._resolvable(store)
+        first = self._unknown_since(store)
+        store.fail("k", terminal=False)
+        time.sleep(0.01)
+        second = self._unknown_since(store)
+        assert not settle.release_unknown("k", updated_at=first)
+        assert not settle.complete_unknown("k", None, updated_at=first)
+        record = _found(store.lookup("k"))
+        assert (record.state, record.updated_at) == (State.UNKNOWN, second)
+
+    def test_a_finished_or_missing_record_is_not_settled(self) -> None:
+        store = self.make_store()
+        settle = self._resolvable(store)
+        store.claim("k", "h", TTL)
+        store.complete("k", "real")
+        written = _found(store.lookup("k")).updated_at
+        assert written is not None
+        assert not settle.release_unknown("k", updated_at=written)
+        assert not settle.complete_unknown("k", "guess", updated_at=written)
+        assert _found(store.lookup("k")).response == "real"
+        assert not settle.release_unknown("missing", updated_at=written)
+        assert not settle.complete_unknown("missing", None, updated_at=written)
+        assert store.lookup("missing") is None
+
+    def test_one_of_many_concurrent_answers_wins(self) -> None:
+        """Half say it happened and half say it did not. One is written."""
+        store = self.make_store()
+        settle = self._resolvable(store)
+        seen = self._unknown_since(store)
+
+        def answer(i: int) -> str | None:
+            if i % 2:
+                return "released" if settle.release_unknown("k", updated_at=seen) else None
+            return "completed" if settle.complete_unknown("k", i, updated_at=seen) else None
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            won = [a for a in pool.map(answer, range(16)) if a]
+        assert len(won) == 1, f"{len(won)} answers were written for one record"
+        record = store.lookup("k")
+        assert (record is None) == (won == ["released"])
 
     # -- ledger query, for stores that opt in (#27) --------------------------
 

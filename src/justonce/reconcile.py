@@ -99,6 +99,10 @@ class Step:
     action: Action
     response: Any = None
     error: str | None = None
+    #: When the record the answer is about was last written, on the store's
+    #: clock. A record written since is a different question, even if it is
+    #: ``UNKNOWN`` again. `None` in a step built by hand.
+    updated_at: float | None = None
 
     @property
     def changes_anything(self) -> bool:
@@ -133,7 +137,7 @@ class Applied:
 
     completed: int = 0
     released: int = 0
-    #: Steps skipped because the record stopped being UNKNOWN after planning.
+    #: Steps skipped because the record changed after planning.
     stale: list[str] = field(default_factory=list)
     #: Steps whose write raised.
     failed: list[tuple[str, str]] = field(default_factory=list)
@@ -161,6 +165,7 @@ def build_plan(
                     outcome=None,
                     action=Action.ERROR,
                     error=f"{type(exc).__name__}: {exc}",
+                    updated_at=record.updated_at,
                 )
             )
             continue
@@ -172,6 +177,7 @@ def build_plan(
                 outcome=outcome,
                 action=_ACTION_FOR[outcome],
                 response=response if outcome is Outcome.APPLIED else None,
+                updated_at=record.updated_at,
             )
         )
     return Plan(steps=steps)

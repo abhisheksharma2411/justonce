@@ -240,6 +240,28 @@ class MySQLStore:
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM justonce_keys WHERE `key` = %s", (key,))
 
+    def complete_unknown(
+        self,
+        key: str,
+        response: Any,
+        *,
+        updated_at: float,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        return self._terminal(
+            key, State.SUCCEEDED, response, retention_seconds, unknown_since=updated_at
+        )
+
+    def release_unknown(self, key: str, *, updated_at: float) -> bool:
+        """See `justonce.stores.base.ResolvableStore`."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM justonce_keys WHERE `key` = %s AND state = %s AND updated_at = %s",
+                (key, State.UNKNOWN.value, updated_at),
+            )
+            return bool(cur.rowcount == 1)
+
     def mark_unknown(self, key: str) -> None:
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(
@@ -346,8 +368,13 @@ class MySQLStore:
     # -- internals ----------------------------------------------------------
 
     def _terminal(
-        self, key: str, state: State, response: Any, retention_seconds: float | None
-    ) -> None:
+        self,
+        key: str,
+        state: State,
+        response: Any,
+        retention_seconds: float | None,
+        unknown_since: float | None = None,
+    ) -> bool:
         # `expires_at` is replaced, never left alone: a terminal record still
         # holding its claim lease would be swept one claim-TTL after it was
         # written, whatever retention says.
@@ -356,12 +383,17 @@ class MySQLStore:
         if retention_seconds is not None:
             params.append(retention_seconds)
         params.append(key)
+        guard = ""
+        if unknown_since is not None:
+            guard = " AND state = %s AND updated_at = %s"
+            params += [State.UNKNOWN.value, unknown_since]
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(
                 f"UPDATE justonce_keys SET state = %s, response = %s, updated_at = {_NOW}, "
-                f"expires_at = {expiry} WHERE `key` = %s",
+                f"expires_at = {expiry} WHERE `key` = %s{guard}",
                 params,
             )
+            return bool(cur.rowcount == 1)
 
     @classmethod
     def _get(cls, cur: Any, key: str) -> Record | None:

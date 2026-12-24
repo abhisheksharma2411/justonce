@@ -20,9 +20,12 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import sys
 from collections.abc import Sequence
 from typing import Any
+
+from .errors import StoreError
 
 TARGET_HELP = "import path of the engine to sweep, as package.module:attribute"
 
@@ -273,6 +276,73 @@ def _reconcile(args: argparse.Namespace, out: Any) -> int:
     return 1 if result.failed else 0
 
 
+def _resolve(args: argparse.Namespace, out: Any) -> int:
+    from .reconcile import Outcome
+
+    def refuse(message: object, code: int) -> int:
+        print(f"justonce resolve: {message}", file=sys.stderr)
+        return code
+
+    try:
+        engine = load_engine(args.engine, requires=("plan_resolution", "apply_reconciliation"))
+    except EngineLoadError as exc:
+        return refuse(exc, 2)
+
+    response = None
+    if args.response is not None:
+        if not args.applied:
+            return refuse("--response goes with --applied", 2)
+        try:
+            response = json.loads(args.response)
+            # Python reads NaN and 1e999; a JSON column may not take them back.
+            json.dumps(response, allow_nan=False)
+        except ValueError as exc:
+            return refuse(f"--response is not JSON: {exc}", 2)
+
+    outcome = Outcome.APPLIED if args.applied else Outcome.NOT_APPLIED
+    try:
+        plan = engine.plan_resolution(args.key, outcome, response)
+    except (LookupError, ValueError) as exc:
+        # Exit 1, as inspect does for a missing key: the command worked and the
+        # answer is "there is nothing here to resolve".
+        return refuse(exc.args[0] if exc.args else exc, 1)
+    except StoreError as exc:
+        return refuse(exc, 2)
+
+    (step,) = plan.steps
+    if args.seen is not None and step.updated_at != args.seen:
+        return refuse(
+            f"{args.key!r} changed since you looked (seen {args.seen!r}, now "
+            f"{step.updated_at!r}). Your answer is about an earlier attempt; check again",
+            1,
+        )
+    print(f"{step.key}\t{step.action.value}\t{outcome.value}\tseen={step.updated_at!r}", file=out)
+    if args.applied and response is None:
+        print("no --response: a retry of this key will get None back", file=sys.stderr)
+    if args.not_applied:
+        print("the next retry of this key will run the effect", file=sys.stderr)
+
+    if not args.apply:
+        print(
+            "dry run: nothing written. To carry this out, repeat it with "
+            f"--apply --seen {step.updated_at!r}",
+            file=sys.stderr,
+        )
+        return 0
+
+    result = engine.apply_reconciliation(plan)
+    print(
+        f"applied: completed={result.completed} released={result.released} "
+        f"skipped_stale={len(result.stale)} failed={len(result.failed)}",
+        file=sys.stderr,
+    )
+    for key in result.stale:
+        print(f"skipped: {key} changed after it was read; nothing written", file=sys.stderr)
+    for key, error in result.failed:
+        print(f"failed: {key}: {error}", file=sys.stderr)
+    return 1 if (result.failed or result.stale) else 0
+
+
 def _at_least(minimum: int) -> Any:
     """An argparse type for a whole number no smaller than `minimum`."""
 
@@ -289,7 +359,6 @@ def _at_least(minimum: int) -> Any:
 
 
 def _bench(args: argparse.Namespace, out: Any) -> int:
-    import json
 
     from .bench import NotBenchable, format_report, run_bench
 
@@ -429,6 +498,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="carry out the plan. Without this the command is read-only.",
     )
     reconcile.set_defaults(func=_reconcile)
+
+    resolve = sub.add_parser(
+        "resolve",
+        help="resolve one UNKNOWN record from your own answer",
+        description=(
+            "For a record no reconciliation adapter can settle: you checked the "
+            "provider by hand and know whether the effect landed. --applied "
+            "completes the record (with --response, the JSON a retry gets back); "
+            "--not-applied releases the key so the next retry RUNS THE EFFECT. "
+            "UNKNOWN is written after the effect returned, so --applied is the "
+            "usual answer. Only an UNKNOWN record can be resolved. Writes "
+            "NOTHING unless --apply is passed."
+        ),
+    )
+    resolve.add_argument("--engine", required=True, help=TARGET_HELP)
+    resolve.add_argument("key", help="the idempotency key, in the caller's namespace")
+    answer = resolve.add_mutually_exclusive_group(required=True)
+    answer.add_argument("--applied", action="store_true", help="the effect landed")
+    answer.add_argument("--not-applied", action="store_true", help="the effect never landed")
+    resolve.add_argument(
+        "--response",
+        default=None,
+        help="with --applied: what the effect would have returned, as JSON",
+    )
+    resolve.add_argument(
+        "--seen",
+        type=float,
+        default=None,
+        help="the seen= value from the dry run. Refuses if the record was written "
+        "since, so an answer about one attempt is never applied to the next.",
+    )
+    resolve.add_argument(
+        "--apply",
+        action="store_true",
+        help="write the resolution. Without this the command is read-only.",
+    )
+    resolve.set_defaults(func=_resolve)
 
     bench = sub.add_parser(
         "bench",
