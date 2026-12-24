@@ -196,7 +196,8 @@ class MySQLStore:
             with self._connect() as conn, conn.cursor() as cur:
                 what = f"mysql claim of {key!r}"
                 if run_statement(lambda: self._inserted(cur, key, request_hash, ttl_seconds), what):
-                    return Claim(won=True, record=self._get(cur, key))
+                    record = run_statement(lambda: self._get(cur, key), what)
+                    return Claim(won=True, record=record)
 
                 # `request_hash = %s` is the divergence guard: without it this
                 # UPDATE overwrites the stored hash and a different payload
@@ -222,7 +223,10 @@ class MySQLStore:
                     what,
                 )
                 won = cur.rowcount == 1
-                return Claim(won=won, record=self._get(cur, key))
+                # A plain read waits on no row lock, but an `ALTER TABLE` holds
+                # it up all the same, and that times out as 1205 too.
+                record = run_statement(lambda: self._get(cur, key), what)
+                return Claim(won=won, record=record)
         except pymysql.err.Error as exc:
             raise StoreError(f"mysql claim failed for {key!r}: {exc}") from exc
 
