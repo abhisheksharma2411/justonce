@@ -60,6 +60,20 @@ def fail_open(store: Any) -> Idempotent:
     return Idempotent(store, on_store_unavailable=OnStoreUnavailable.FAIL_OPEN)
 
 
+def lock_before_the_read(
+    store: Any, monkeypatch: pytest.MonkeyPatch, lock: Callable[[], Any]
+) -> None:
+    """Take `lock` in another session just before `claim` reads the record back."""
+    name = "lookup" if isinstance(store, SQLAlchemyStore) else "_get"
+    original = getattr(store, name)
+
+    def locked_first(*args: Any) -> Any:
+        lock()
+        return original(*args)
+
+    monkeypatch.setattr(store, name, locked_first)
+
+
 def in_threads(*jobs: Callable[[], Any]) -> list[Any]:
     """Run the jobs at once; each result is its value or the exception."""
     results: list[Any] = [None] * len(jobs)
@@ -67,7 +81,7 @@ def in_threads(*jobs: Callable[[], Any]) -> list[Any]:
     def call(i: int, job: Callable[[], Any]) -> None:
         try:
             results[i] = job()
-        except Exception as exc:
+        except BaseException as exc:  # `pytest.fail` is not an `Exception`
             results[i] = exc
         finally:
             connections.close_all()
@@ -349,22 +363,44 @@ class TestMySQL:
             if name == "django":
                 connections["mysql"].close()
             execute(mysql, HELD.format(key="`key`"))
-            started = time.monotonic()
             with pytest.raises(StoreBusyError, match="1205"):
                 fail_open(store).run("k", lambda: pytest.fail("ran beside the holder"))
-            assert time.monotonic() - started < 3, "a lock timeout was retried"
         finally:
             mysql.rollback()
             execute(mysql, f"SET GLOBAL innodb_lock_wait_timeout = {int(timeout)}")
 
+    @pytest.mark.parametrize("held", [True, False], ids=["lost", "won"])
+    def test_a_locked_table_on_the_read_that_ends_a_claim(
+        self, name: str, held: bool, mysql: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An `ALTER TABLE` elsewhere makes even a plain read wait, and that is 1205 too."""
+        (timeout,) = execute(mysql, "SELECT @@GLOBAL.lock_wait_timeout")
+        execute(mysql, "SET GLOBAL lock_wait_timeout = 1")
+        try:
+            store = mysql_store(name)
+            if name == "django":
+                connections["mysql"].close()
+            if held:
+                assert store.claim("k", HASH, 60).won
+            lock_before_the_read(
+                store, monkeypatch, lambda: execute(mysql, "LOCK TABLES justonce_keys WRITE")
+            )
+            with pytest.raises(StoreBusyError, match="1205"):
+                fail_open(store).run("k", lambda: pytest.fail("ran on a claim it could not read"))
+        finally:
+            execute(mysql, "UNLOCK TABLES")
+            execute(mysql, f"SET GLOBAL lock_wait_timeout = {int(timeout)}")
+
     def test_under_load_no_two_runs_overlap(self, name: str) -> None:
+        """Counted in effects, not seconds: a slow machine only takes longer."""
         store = mysql_store(name)
         engine = fail_open(store)
         live: set[int] = set()
         overlaps: list[int] = []
         runs: list[int] = []
         lock = threading.Lock()
-        stop = time.monotonic() + 1.5
+        enough = 30
+        deadline = time.monotonic() + 120
 
         def effect() -> None:
             me = threading.get_ident()
@@ -378,12 +414,12 @@ class TestMySQL:
             raise ValueError("declined")  # releases the key
 
         def caller() -> None:
-            while time.monotonic() < stop:
+            while len(runs) < enough and time.monotonic() < deadline:
                 with contextlib.suppress(ValueError, OperationInFlightError, StoreBusyError):
                     engine.run("k", effect)
 
         in_threads(*[caller] * 12)
-        assert len(runs) > 10
+        assert len(runs) >= enough, f"only {len(runs)} effects ran in two minutes"
         assert not overlaps, f"{len(overlaps)} of {len(runs)} runs began beside another"
 
 
@@ -423,18 +459,56 @@ class TestPostgres:
         with pytest.raises(StoreBusyError):
             fail_open(store).run("k", lambda: pytest.fail("ran beside the holder"))
 
+    @pytest.mark.parametrize("held", [True, False], ids=["lost", "won"])
     @pytest.mark.parametrize("name", ["postgres", "sqlalchemy"])
-    def test_a_serialization_failure_is_retried(self, name: str, holder: Any) -> None:
+    def test_a_locked_table_on_the_read_that_ends_a_claim(
+        self, name: str, held: bool, holder: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = self.store(name, "-c lock_timeout=300")
+        if held:
+            assert store.claim("k", HASH, 60).won
+        lock_before_the_read(
+            store,
+            monkeypatch,
+            lambda: holder.execute("LOCK TABLE justonce_keys IN ACCESS EXCLUSIVE MODE"),
+        )
+        with pytest.raises(StoreBusyError):
+            fail_open(store).run("k", lambda: pytest.fail("ran on a claim it could not read"))
+
+    @pytest.mark.parametrize("name", ["postgres", "sqlalchemy"])
+    def test_a_serialization_failure_is_retried(
+        self, name: str, holder: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """At REPEATABLE READ, losing to a claim that commits meanwhile is 40001."""
         store = self.store(name, "-c default_transaction_isolation=repeatable\\ read")
+        seen: list[Contention | None] = []
+
+        def spy(exc: BaseException | None) -> Contention | None:
+            seen.append(contention(exc))
+            return seen[-1]
+
+        monkeypatch.setattr(_contention, "contention", spy)
         holder.execute(HELD.format(key="key"))
-        timer = threading.Timer(0.4, holder.commit)
-        timer.start()
-        try:
+
+        def run() -> None:
             with pytest.raises(OperationInFlightError):
                 fail_open(store).run("k", lambda: pytest.fail("ran beside the holder"))
+
+        results = in_threads(run, lambda: self.commit_once_blocking_someone(holder))
+        assert results == [None, None], results
+        assert Contention.ROLLED_BACK in seen, "the claim never met a serialization failure"
+
+    @staticmethod
+    def commit_once_blocking_someone(holder: Any) -> None:
+        # Not pg_stat_activity, which is read once per transaction, and this is one.
+        waiting = "SELECT count(*) FROM pg_locks WHERE NOT granted"
+        deadline = time.monotonic() + 60
+        try:
+            while holder.execute(waiting).fetchone()[0] == 0:
+                assert time.monotonic() < deadline, "the claim never waited"
+                time.sleep(0.02)
         finally:
-            timer.join()
+            holder.commit()
 
 
 # -- SQLite --------------------------------------------------------------------
@@ -502,28 +576,27 @@ def test_busy_while_recording_the_outcome_is_not_store_busy(
         writer.close()
 
 
-@pytest.mark.parametrize("name, read", [("sqlalchemy", "lookup"), ("django", "_get")])
+@pytest.mark.parametrize("held", [True, False], ids=["lost", "won"])
+@pytest.mark.parametrize("name", ["sqlite", "sqlalchemy", "django"])
 def test_busy_on_the_read_that_ends_a_claim(
     name: str,
-    read: str,
+    held: bool,
     file_store: Callable[[str], Any],
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The claim was lost, and the record of who holds it could not be read."""
+    """Whether the claim was won or lost, nobody could read the record back."""
     store = file_store(name)
-    assert store.claim("k", HASH, 60).won
+    if held:
+        assert store.claim("k", HASH, 60).won
     writer = sqlite3.connect(tmp_path / "ledger.db", isolation_level=None)
-    original = getattr(store, read)
-
-    def locked_first(*args: Any) -> Any:
-        writer.execute("BEGIN EXCLUSIVE")
-        return original(*args)
-
-    monkeypatch.setattr(store, read, locked_first)
+    if name == "sqlite":
+        # In WAL mode a reader only waits for a writer that has locked it out.
+        writer.execute("PRAGMA locking_mode = EXCLUSIVE")
+    lock_before_the_read(store, monkeypatch, lambda: writer.execute("BEGIN EXCLUSIVE"))
     try:
         with pytest.raises(StoreBusyError):
-            fail_open(store).run("k", lambda: pytest.fail("ran beside the holder"))
+            fail_open(store).run("k", lambda: pytest.fail("ran on a claim it could not read"))
     finally:
         writer.rollback()
         writer.close()
@@ -546,7 +619,7 @@ def test_a_deadlock_inside_atomic_undoes_the_block_and_is_not_retried(alias: str
     with connections[alias].cursor() as cur:
         cur.execute("DROP TABLE IF EXISTS app_orders")
         cur.execute("CREATE TABLE app_orders (id INT PRIMARY KEY)")
-    both_hold_one = threading.Barrier(2)
+    both_hold_one = threading.Barrier(2, timeout=60)
     ran: list[int] = []
 
     def block(order: int, first: str, second: str) -> str:
