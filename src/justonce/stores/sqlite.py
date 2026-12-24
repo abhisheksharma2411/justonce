@@ -17,7 +17,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ..errors import StoreError
+from ..errors import StoreBusyError, StoreError
+from ._contention import contention
 from .base import (
     LIKE_ESCAPE,
     Claim,
@@ -202,8 +203,11 @@ class SqliteStore:
                 if cur.rowcount == 1:
                     return Claim(won=True, record=self._get(key))
                 return Claim(won=False, record=self._get(key))
-            except sqlite3.Error as exc:  # pragma: no cover - defensive
-                raise StoreError(f"sqlite claim failed for {key!r}: {exc}") from exc
+            except sqlite3.Error as exc:
+                # Locked means another process is writing, after `timeout` had
+                # already been spent waiting for it. The file is there.
+                error = StoreBusyError if contention(exc) else StoreError
+                raise error(f"sqlite claim failed for {key!r}: {exc}") from exc
 
     def complete(self, key: str, response: Any, *, retention_seconds: float | None = None) -> None:
         self._set_terminal(key, State.SUCCEEDED, response, retention_seconds)

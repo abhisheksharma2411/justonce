@@ -40,6 +40,7 @@ from .errors import (
     KeyTooLongError,
     OperationInFlightError,
     ResponseDecodeError,
+    StoreBusyError,
     StoreError,
     UnsupportedByStore,
 )
@@ -82,6 +83,7 @@ __all__ = [
     "State",
     "Step",
     "Store",
+    "StoreBusyError",
     "StoreError",
     "ThreadedStore",
     "UnsupportedByStore",

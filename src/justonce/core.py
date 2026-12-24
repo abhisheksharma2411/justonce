@@ -178,6 +178,8 @@ class Idempotent:
             OperationInFlightError: another caller holds the claim.
             StoreError: the store could not be reached, under the default
                 `OnStoreUnavailable.FAIL_CLOSED`.
+            StoreBusyError: other callers held the key's lock for too long.
+                Under either policy; the effect did not run.
         """
         ttl = self.ttl_seconds if ttl_seconds is None else ttl_seconds
         retention = (

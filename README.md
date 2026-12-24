@@ -223,13 +223,24 @@ is already erroring and retrying, and every one of those retries applies the
 effect again. This is how a database outage becomes a finance incident. Choose
 it only for effects that genuinely tolerate being applied twice.
 
+**A busy store is not a missing one.** A deadlock, or a lock somebody else is
+still holding, means another caller has this key right now. That raises
+`StoreBusyError` under either policy and the effect does not run; try the call
+again. It is a `StoreError`, so code that catches that still catches it. The
+stores retry a claim a few times first when the database says it rolled the whole
+claim back, which is what MySQL, MariaDB and Postgres promise after a deadlock.
+Inside your own `transaction.atomic()` block `DjangoStore` does not retry: the
+deadlock undid your earlier writes too, so the block is marked for rollback and
+you have to run it again.
+
 Two things stay true even under fail-open:
 
 * **It covers the claim only.** If the claim succeeded and the *outcome write*
   failed, the effect has already run and the honest answer is `UNKNOWN`, for
   reconciliation to resolve. Fail-open never converts that into a silent
   success.
-* **It is never inferred.** Only `StoreError` opens the gate. A `KeyTooLongError`
+* **It is never inferred.** Only a `StoreError` that is not a `StoreBusyError`
+  opens the gate. A `KeyTooLongError`
   also comes out of `claim`, and it means the key is about to be truncated into
   a collision with a different intent — running the effect is the worst possible
   response to it, so it propagates exactly as it does today.

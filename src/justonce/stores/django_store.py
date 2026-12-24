@@ -34,9 +34,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any, Callable, Literal, TypeVar
 
-from ..errors import AmbientTransactionError, StoreError
+from ..errors import AmbientTransactionError, StoreBusyError, StoreError
+from ._contention import Contention, contention, run_statement
 from .base import (
     LIKE_ESCAPE,
     Claim,
@@ -54,6 +55,8 @@ except ImportError as exc:  # pragma: no cover
     raise ImportError(
         "DjangoStore requires Django. Install with: pip install justonce[django]"
     ) from exc
+
+T = TypeVar("T")
 
 TABLE = "justonce_keys"
 
@@ -335,8 +338,10 @@ class DjangoStore:
         try:
             with self._conn.cursor() as cur:
                 self._check_key_column(cur)
-                if self._inserted(cur, key, request_hash, ttl_seconds):
-                    return Claim(won=True, record=self._get(cur, key))
+                if self._claiming(
+                    key, lambda: self._inserted(cur, key, request_hash, ttl_seconds)
+                ):
+                    return Claim(won=True, record=self._claiming(key, lambda: self._get(cur, key)))
 
                 # Lost the insert. Reclaim only if the holder's lease expired,
                 # and only through a conditional UPDATE so two reclaimers cannot
@@ -345,22 +350,48 @@ class DjangoStore:
                 # `request_hash = %s` is the divergence guard, not an
                 # optimisation. Without it this UPDATE overwrites the stored
                 # hash and a *different* payload inherits the key and executes.
-                cur.execute(
-                    f"UPDATE {TABLE} SET state = %s, request_hash = %s, "
-                    f"updated_at = {now_sql}, expires_at = {now_sql} + %s, "
-                    "attempts = attempts + 1, response = NULL "
-                    f"WHERE {self._key_col} = %s AND state = %s AND request_hash = %s "
-                    f"AND expires_at IS NOT NULL AND expires_at < {now_sql}",
-                    [
-                        State.IN_PROGRESS.value, request_hash, ttl_seconds,
-                        key, State.IN_PROGRESS.value, request_hash,
-                    ],
+                self._claiming(
+                    key,
+                    lambda: cur.execute(
+                        f"UPDATE {TABLE} SET state = %s, request_hash = %s, "
+                        f"updated_at = {now_sql}, expires_at = {now_sql} + %s, "
+                        "attempts = attempts + 1, response = NULL "
+                        f"WHERE {self._key_col} = %s AND state = %s AND request_hash = %s "
+                        f"AND expires_at IS NOT NULL AND expires_at < {now_sql}",
+                        [
+                            State.IN_PROGRESS.value, request_hash, ttl_seconds,
+                            key, State.IN_PROGRESS.value, request_hash,
+                        ],
+                    ),
                 )
-                if cur.rowcount == 1:
-                    return Claim(won=True, record=self._get(cur, key))
-                return Claim(won=False, record=self._get(cur, key))
+                won = cur.rowcount == 1
+                return Claim(won=won, record=self._claiming(key, lambda: self._get(cur, key)))
+        except StoreBusyError:
+            raise
         except Exception as exc:
             raise StoreError(f"django claim failed for {key!r}: {exc}") from exc
+
+    def _claiming(self, key: str, run: Callable[[], T]) -> T:
+        """Run one of `claim`'s statements, retrying only outside a transaction.
+
+        Inside the caller's ``atomic()`` block a deadlock has undone the
+        caller's earlier writes too. Postgres refuses to go on after one. MySQL
+        carries on in a new transaction, and a caller that caught the error
+        would commit the second half of its block without the first, so the
+        block is marked for rollback.
+        """
+        try:
+            return run_statement(
+                run,
+                f"django claim of {key!r}",
+                driver_error=lambda exc: exc.__cause__,
+                own_transaction=not self.in_ambient_transaction(),
+            )
+        except StoreBusyError as exc:
+            cause = exc.__cause__.__cause__ if exc.__cause__ is not None else None
+            if contention(cause) is Contention.ROLLED_BACK and self._conn.in_atomic_block:
+                django_transaction.set_rollback(True, using=self.using)
+            raise
 
     def _inserted(self, cur: Any, key: str, request_hash: str, ttl_seconds: float) -> bool:
         """Try the claiming insert. False when the key is already taken."""
