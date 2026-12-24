@@ -607,6 +607,26 @@ exits 1 when no record exists, so a script can tell "nothing here" from "fine"
 without parsing text. Both are namespaced like the rest of the engine — a
 per-tenant engine cannot read another tenant's record by guessing a key.
 
+When nothing can answer for a provider (no adapter, a bank transfer, a call to
+support), the answer comes from a person. `resolve` records it:
+
+```sh
+justonce resolve --engine myapp.idempotency:engine charge:order_991 \
+    --applied --response '{"id": "ch_3Px"}'
+# charge:order_991   complete   applied
+# dry run: nothing written. Pass --apply to carry this out.
+```
+
+It prints the plan and writes nothing until `--apply` is passed. `--applied`
+completes the record, and the next retry gets the `--response` (JSON) back
+instead of running the effect. `--not-applied` releases it, so the next retry
+runs the effect. Only an `UNKNOWN` record can be resolved: a key that
+succeeded, is still in flight or does not exist exits 1 with the reason. If
+the record changes between the plan and `--apply`, it is left alone and
+reported as stale. `engine.plan_resolution(key, "applied", response)` is the
+same thing in Python, and its plan goes to `apply_reconciliation` like any
+other.
+
 One kind of record neither command lists. A worker killed mid-effect (OOM,
 SIGKILL, a deploy) leaves its claim `IN_PROGRESS`, and nothing marks it
 `UNKNOWN`, because the process that would have is gone. A retry reclaims it once

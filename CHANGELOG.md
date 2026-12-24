@@ -122,6 +122,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`justonce resolve`: settle an `UNKNOWN` record by hand.** When no adapter
+  can ask the provider, an operator who checked can now record the answer:
+  `--applied` completes the record (with an optional JSON `--response` that
+  retries get back), `--not-applied` releases it so the next retry runs the
+  effect. It is a dry run unless `--apply` is passed, refuses any record that
+  is not `UNKNOWN` (exit 1), and leaves a record alone if it changed between
+  plan and apply. In Python it is `Idempotent.plan_resolution()`, which
+  returns a normal reconciliation plan for `apply_reconciliation()`.
+
 - **Airflow integration: `justonce.integrations.airflow`** ([#16]).
   `@idempotent_task`, placed under `@task`, runs a task's body once per dag,
   task, map index and logical date, so clearing a run does not pay twice. Runs

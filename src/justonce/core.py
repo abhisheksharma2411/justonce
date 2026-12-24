@@ -43,7 +43,7 @@ from .machine import (
 )
 from .migration import LegacyLookup, Prior, as_prior
 from .namespacing import belongs, check_namespace, scoped, unscoped
-from .reconcile import Action, Applied, Plan, ReconciliationProvider, build_plan
+from .reconcile import Action, Applied, Outcome, Plan, ReconciliationProvider, build_plan
 from .stores.base import Claim, Record, State, Store
 
 T = TypeVar("T")
@@ -548,6 +548,49 @@ class Idempotent:
         """
         records = self.unresolved(older_than=older_than, limit=limit)
         return build_plan(records, provider)
+
+    def plan_resolution(self, key: str, outcome: Outcome | str, response: Any = None) -> Plan:
+        """A one-record plan from an operator's own answer. Writes nothing.
+
+        Reconciliation leaves a record in ``UNKNOWN`` when no adapter can say
+        what happened, "for a human or a later run". This is the human's half:
+        someone checked the provider's dashboard and knows whether the effect
+        landed. Carry the plan out with `apply_reconciliation`, which re-reads
+        the record before it writes, as it does for a provider's plan.
+
+        `outcome` is ``APPLIED`` or ``NOT_APPLIED``. ``APPLIED`` completes the
+        record, and `response` is what later replays of the key return, so give
+        the response the effect would have returned (a charge id, say).
+        ``NOT_APPLIED`` releases the key, so the next retry runs the effect.
+
+        Only an ``UNKNOWN`` record can be resolved. A completed record already
+        holds a fact, and one in progress is still owned by the process running
+        it; writing an operator's answer over either would replace what
+        happened with what someone believed happened.
+
+        Raises:
+            LookupError: there is no record for `key` in this namespace.
+            ValueError: the record is not ``UNKNOWN``, `outcome` is
+                ``UNRESOLVED``, or `response` is given for ``NOT_APPLIED``.
+        """
+        answer = Outcome(outcome)
+        if answer is Outcome.UNRESOLVED:
+            raise ValueError("a resolution must be applied or not_applied; unresolved leaves it as it is")
+        if answer is Outcome.NOT_APPLIED and response is not None:
+            raise ValueError("only an applied outcome records a response")
+        record = self.lookup(key)
+        if record is None:
+            raise LookupError(f"no record for {key!r}")
+        if record.state is not State.UNKNOWN:
+            raise ValueError(
+                f"{key!r} is {record.state.value}, not unknown: only an UNKNOWN record can be resolved"
+            )
+
+        class _Answer:
+            def outcome_for(self, _record: Record) -> tuple[Outcome, Any]:
+                return answer, response
+
+        return build_plan([record], _Answer())
 
     def apply_reconciliation(self, plan: Plan) -> Applied:
         """Carry out a plan built by `plan_reconciliation`.
