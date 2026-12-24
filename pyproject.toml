@@ -68,6 +68,8 @@ dev = [
     # Tests only, as with Stripe: the Adyen adapter imports nothing from it,
     # but the tests drive the real SDK and sign webhooks with its own HMAC code.
     "Adyen>=16",
+    # Tests only, likewise: the Razorpay adapter is driven through the real SDK.
+    "razorpay>=2.0",
     # Redis 5.0 is where scripts began replicating by effect, which is what
     # lets the claim script read TIME before it writes.
     "redis>=5.0",

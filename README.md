@@ -464,6 +464,56 @@ this checks each one. `event_codes=("REFUND",)` reconciles a refund instead of a
 payment. The recorded response leaves out `additionalData`, which holds the
 signature and can hold card details.
 
+### Razorpay: a different header for each operation
+
+Razorpay has no single idempotency header. Payouts, refunds and direct transfers
+each have their own, and nothing else has one. A header sent to the wrong
+endpoint is not an error, it just doesn't protect you, so you name the operation:
+
+```python
+from justonce.providers.razorpay import RazorpayPayoutReconciler, headers, reference
+
+@justonce.idempotent(key=lambda order: operation_key("payout", order.id))
+def pay_out(order):
+    payout = client.post(
+        "/v1/payouts",
+        {"account_number": ACCOUNT, "fund_account_id": order.fund_account,
+         "amount": order.total, "currency": "INR", "mode": "IMPS",
+         "purpose": "payout", "reference_id": reference()},
+        headers=headers("payout"),
+    )
+    return {"id": payout["id"], "status": payout["status"]}
+```
+
+| Operation | Header | Reconcile with |
+|---|---|---|
+| `"payout"` | `X-Payout-Idempotency` | `RazorpayPayoutReconciler`, or webhooks |
+| `"refund"` | `X-Refund-Idempotency` | webhooks, matched on `receipt=reference()` |
+| `"transfer"` (direct) | `X-Transfer-Idempotency` | nothing; the webhook carries no reference |
+| orders, captures, payment links, … | none | `headers()` raises `UnsupportedOperationError` |
+
+The key is sent as a 36-character digest, because Razorpay accepts no `:` in it.
+`reference(key)` turns a ledger key into the value to search for in the
+dashboard. **Razorpay doesn't document how long it remembers a key**, so resolve
+`UNKNOWN` records promptly rather than counting on justonce's 30 days.
+
+```python
+provider = RazorpayPayoutReconciler(client, account_number=ACCOUNT,
+                                    namespace=engine.namespace)
+engine.apply_reconciliation(engine.plan_reconciliation(provider))
+```
+
+`processed` completes the record. `failed`, `reversed`, `rejected` and
+`cancelled` release it. Anything else, or nothing found, stays `UNRESOLVED`, and
+two live payouts for one key are an `ERROR` step. A released key still sends
+Razorpay the same idempotency key, so the retry may get the same failed payout
+back: check its status, and use a new key to deliberately pay again.
+
+`RazorpayWebhookReconciler([(raw_body, signature), ...], secret=...,
+operation="refund")` answers from stored webhooks instead. Each signature is
+checked against the raw body first, and a delivery that fails is ignored and
+listed in `provider.rejected`. Pass a list of secrets while rotating one.
+
 ### What gets stored, and how to encrypt it
 
 **Say this part out loud, because the library used to not.** `complete()` stores
@@ -1110,7 +1160,7 @@ The core is small on purpose. Most of the value is at the edges, and that's wher
 
 - **A store for your database** — MySQL, DynamoDB, MongoDB, Redis, Spanner, D1. The contract is six methods, and [`justonce.conformance`](src/justonce/conformance.py) is an executable version of it. If your store passes the suite, it's correct by this project's definition.
 - **A framework integration** — Airflow, or anything else with its own redelivery story. Celery, Dramatiq, RQ, Flask, Django views, ASGI and AWS Lambda are done.
-- **A provider adapter** — map `justonce` keys onto Adyen, Razorpay, PayPal native idempotency, so both sides agree on identity. [Stripe](src/justonce/providers/stripe.py) is done and is the pattern to copy.
+- **A provider adapter** — map `justonce` keys onto PayPal, Braintree or Twilio native idempotency, so both sides agree on identity. Adyen, Razorpay and [Stripe](src/justonce/providers/stripe.py) are done; Stripe is the pattern to copy.
 
 Adding a store is genuinely one file plus one conformance class. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [good first issues](https://github.com/abhisheksharma2411/justonce/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 
