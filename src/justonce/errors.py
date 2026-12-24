@@ -142,6 +142,21 @@ class StoreError(JustOnceError):
     """
 
 
+class StoreBusyError(StoreError):
+    """The store is up, and other callers kept this one from getting an answer.
+
+    A deadlock that outlasted the store's retries, or a lock that was not
+    released in time. Only a claim raises this, so the effect has not run; try the
+    call again. A busy store that could not record an *outcome* raises something
+    else, because by then the effect has run.
+
+    A `StoreError`, so code that catches that still catches this. It is its own
+    type because `OnStoreUnavailable.FAIL_OPEN` must not run the effect for it:
+    an unreachable store means nobody can hold the key, and a busy one usually
+    means somebody does.
+    """
+
+
 class UnsupportedByStore(JustOnceError):
     """The configured store does not implement an optional capability.
 

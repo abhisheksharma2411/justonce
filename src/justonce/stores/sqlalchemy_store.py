@@ -40,9 +40,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 from ..errors import StoreError
+from ._contention import run_statement
 from .base import (
     LIKE_ESCAPE,
     Claim,
@@ -61,6 +62,8 @@ except ImportError as exc:  # pragma: no cover
     raise ImportError(
         "SQLAlchemyStore requires SQLAlchemy. Install with: pip install justonce[sqlalchemy]"
     ) from exc
+
+T = TypeVar("T")
 
 
 class _Dialect:
@@ -352,8 +355,20 @@ class SQLAlchemyStore:
                 result = conn.execute(statement, params or {})
                 rows = list(result) if result.returns_rows else []
                 return _Result(rows=rows, rowcount=result.rowcount)
-        except SQLAlchemyError as exc:  # pragma: no cover - driver-dependent
+        except SQLAlchemyError as exc:
             raise StoreError(str(exc)) from exc
+
+    def _claiming(self, key: str, run: Callable[[], T]) -> T:
+        """Run one of `claim`'s statements. See `justonce.stores._contention`.
+
+        Only `claim` goes through here. `StoreBusyError` promises that the
+        effect has not run, and by the time an outcome is written it has.
+        """
+        return run_statement(
+            run,
+            f"{self._d.name} claim of {key!r}",
+            driver_error=lambda exc: getattr(exc.__cause__, "orig", None),
+        )
 
     def _fetchone(self, template: str, params: dict[str, Any] | None = None) -> Any:
         rows = self._execute(self._sql(template), params).rows
@@ -398,33 +413,31 @@ class SQLAlchemyStore:
             "request_hash": request_hash,
             "ttl": float(ttl_seconds),
         }
-        result = self._execute(self._sql(self._d.claim), params)
+        result = self._claiming(key, lambda: self._execute(self._sql(self._d.claim), params))
         if self._won(result):
-            return Claim(won=True, record=self.lookup(key))
+            return Claim(won=True, record=self._claiming(key, lambda: self.lookup(key)))
 
         # Not free. Either someone holds it, or their lease lapsed and nobody
         # has taken it back yet.
-        reclaimed = self._execute(
-            self._sql(
-                "UPDATE justonce_keys SET "
-                "  state = :state, request_hash = :request_hash, response = NULL, "
-                "  attempts = attempts + 1, updated_at = {now}, expires_at = {now} + :ttl "
-                "WHERE {key} = :key "
-                # The expiry test belongs in the statement, not around it: read
-                # it first and two reclaimers both see a lapsed lease.
-                "  AND expires_at IS NOT NULL AND expires_at <= {now} "
-                "  AND state = :in_progress "
-                # A lapsed lease is only reclaimable for the *same* request. A
-                # different payload under the same key is the caller reusing a
-                # key for a new intent, which must surface as reuse rather than
-                # quietly overwrite the first.
-                "  AND request_hash = :request_hash"
-            ),
-            {**params, "in_progress": State.IN_PROGRESS.value},
+        reclaim = self._sql(
+            "UPDATE justonce_keys SET "
+            "  state = :state, request_hash = :request_hash, response = NULL, "
+            "  attempts = attempts + 1, updated_at = {now}, expires_at = {now} + :ttl "
+            "WHERE {key} = :key "
+            # The expiry test belongs in the statement, not around it: read
+            # it first and two reclaimers both see a lapsed lease.
+            "  AND expires_at IS NOT NULL AND expires_at <= {now} "
+            "  AND state = :in_progress "
+            # A lapsed lease is only reclaimable for the *same* request. A
+            # different payload under the same key is the caller reusing a
+            # key for a new intent, which must surface as reuse rather than
+            # quietly overwrite the first.
+            "  AND request_hash = :request_hash"
         )
-        if reclaimed.rowcount == 1:
-            return Claim(won=True, record=self.lookup(key))
-        return Claim(won=False, record=self.lookup(key))
+        reclaim_params = {**params, "in_progress": State.IN_PROGRESS.value}
+        reclaimed = self._claiming(key, lambda: self._execute(reclaim, reclaim_params))
+        record = self._claiming(key, lambda: self.lookup(key))
+        return Claim(won=reclaimed.rowcount == 1, record=record)
 
     def _won(self, result: _Result) -> bool:
         """Did our INSERT land?

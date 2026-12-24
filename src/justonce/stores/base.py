@@ -340,7 +340,10 @@ class Store(Protocol):
         original hash still on the record, so the layer above can raise.
 
         Must NOT raise on losing a claim — losing is an expected outcome, not an
-        error. Raise `StoreError` only when the store itself failed.
+        error. Raise `StoreError` only when the store itself failed, and
+        `StoreBusyError` when it answered but other callers' locks kept this
+        claim from being decided. `OnStoreUnavailable.FAIL_OPEN` runs the effect
+        for the first and must not for the second.
         """
         ...
 

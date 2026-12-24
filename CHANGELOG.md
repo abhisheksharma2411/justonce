@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Under `FAIL_OPEN`, a database busy with a key was treated as a database that
+  was down, and the effect ran beside whoever held the key.** On MySQL and
+  MariaDB that needed nothing unusual: when a key is released, the `INSERT`s
+  waiting on it each take a shared lock on the deleted row, each then wants an
+  exclusive one, and InnoDB rolls one back as a deadlock (error 1213). That
+  surfaced as `StoreError`, which `FAIL_OPEN` reads as an outage. With 12 callers
+  on one key whose effect keeps failing, `MySQLStore`, `SQLAlchemyStore` and
+  `DjangoStore` ran 40% to 83% of effects beside another run of the same key.
+
+  The same happened, less often, for a MySQL lock wait timeout (1205), a Postgres
+  deadlock, serialization failure or `lock_timeout` (`40P01`, `40001`, `55P03`),
+  and a SQLite file locked by another process.
+
+  These now raise `StoreBusyError`, a new subclass of `StoreError`, and
+  `FAIL_OPEN` does not run the effect for it. A claim the database rolled back
+  whole is retried first, up to five times with a short random wait, so most
+  deadlocks are never seen. A lock timeout is not retried.
+
+  **Changed for `FAIL_OPEN` users:** a call that used to run unguarded because the
+  database was busy now raises `StoreBusyError`. An unreachable database still
+  fails open. Under `FAIL_CLOSED`, the default, no duplicate was possible; the
+  difference there is that a deadlocked claim is usually retried instead of
+  raised. Third-party stores should raise `StoreBusyError` for contention; one
+  that raises plain `StoreError` behaves as before.
+
+  `DjangoStore` inside the caller's `atomic()` block does not retry. The deadlock
+  undid the caller's earlier writes, and MySQL would let the block carry on and
+  commit the rest, so the block is marked for rollback.
+
 - **Applying a reconciliation plan could release a retry that was running.**
   `apply_reconciliation` read the record and then wrote without a condition. If
   someone else released the key and a retry claimed it in between, the write

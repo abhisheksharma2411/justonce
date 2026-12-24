@@ -25,7 +25,7 @@ import enum
 from dataclasses import dataclass
 from typing import Any, cast
 
-from .errors import KeyReuseError, OperationInFlightError, StoreError
+from .errors import KeyReuseError, OperationInFlightError, StoreBusyError, StoreError
 from .stores.base import Record, State
 
 
@@ -62,6 +62,10 @@ class OnStoreUnavailable(str, enum.Enum):
     outage is when retries are most frequent, because the callers upstream are
     already seeing errors and retrying, and every one of those retries runs the
     effect again with nothing in the way.
+
+    It covers a store that cannot be reached. A store that is reachable but busy,
+    with a deadlock or a lock held by someone else, raises `StoreBusyError` and
+    the effect does not run.
 
     Choose this only for effects that genuinely tolerate being applied twice.
     "The customer would probably notice and call us" is not tolerance.
@@ -213,7 +217,11 @@ def unguarded_run_allowed(exc: BaseException, policy: OnStoreUnavailable) -> boo
       into a collision with a different intent, so running the effect is the
       worst available response. Anything else escaping `claim` is a bug in that
       store, and a bug of unknown shape is not grounds for an unguarded effect.
+    * It must not be `StoreBusyError`. The store answered: other callers are
+      contending for the key, so running now means running beside one of them.
     """
+    if isinstance(exc, StoreBusyError):
+        return False
     return policy is OnStoreUnavailable.FAIL_OPEN and isinstance(exc, StoreError)
 
 

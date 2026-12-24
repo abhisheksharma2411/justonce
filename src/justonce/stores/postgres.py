@@ -20,6 +20,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from ..errors import StoreError
+from ._contention import run_statement
 from .base import (
     LIKE_ESCAPE,
     Claim,
@@ -122,45 +123,52 @@ class PostgresStore:
         check_key_length(key, self.max_key_length, "postgres")
         try:
             with self._connect() as conn:
-                row = conn.execute(
-                    f"""
-                    INSERT INTO justonce_keys
-                        (key, state, request_hash, created_at, updated_at, expires_at)
-                    VALUES (%s, %s, %s, {_NOW}, {_NOW}, {_NOW} + %s)
-                    ON CONFLICT (key) DO NOTHING
-                    RETURNING key
-                    """,
-                    (key, State.IN_PROGRESS.value, request_hash, ttl_seconds),
-                ).fetchone()
+                what = f"postgres claim of {key!r}"
+                row = run_statement(
+                    lambda: conn.execute(
+                        f"""
+                        INSERT INTO justonce_keys
+                            (key, state, request_hash, created_at, updated_at, expires_at)
+                        VALUES (%s, %s, %s, {_NOW}, {_NOW}, {_NOW} + %s)
+                        ON CONFLICT (key) DO NOTHING
+                        RETURNING key
+                        """,
+                        (key, State.IN_PROGRESS.value, request_hash, ttl_seconds),
+                    ).fetchone(),
+                    what,
+                )
                 if row is not None:
-                    return Claim(won=True, record=self._get(conn, key))
+                    record = run_statement(lambda: self._get(conn, key), what)
+                    return Claim(won=True, record=record)
 
                 # `request_hash = %s` here is the divergence guard, not an
                 # optimisation. Without it this UPDATE overwrites the stored
                 # hash and a *different* payload inherits the key and executes.
                 # A caller whose hash differs must lose and meet the original
                 # hash on the record.
-                row = conn.execute(
-                    f"""
-                    UPDATE justonce_keys
-                       SET state = %s, request_hash = %s, updated_at = {_NOW},
-                           expires_at = {_NOW} + %s, attempts = attempts + 1,
-                           response = NULL
-                     WHERE key = %s
-                       AND state = %s
-                       AND request_hash = %s
-                       AND expires_at IS NOT NULL
-                       AND expires_at < {_NOW}
-                    RETURNING key
-                    """,
-                    (
-                        State.IN_PROGRESS.value, request_hash, ttl_seconds,
-                        key, State.IN_PROGRESS.value, request_hash,
-                    ),
-                ).fetchone()
-                if row is not None:
-                    return Claim(won=True, record=self._get(conn, key))
-                return Claim(won=False, record=self._get(conn, key))
+                row = run_statement(
+                    lambda: conn.execute(
+                        f"""
+                        UPDATE justonce_keys
+                           SET state = %s, request_hash = %s, updated_at = {_NOW},
+                               expires_at = {_NOW} + %s, attempts = attempts + 1,
+                               response = NULL
+                         WHERE key = %s
+                           AND state = %s
+                           AND request_hash = %s
+                           AND expires_at IS NOT NULL
+                           AND expires_at < {_NOW}
+                        RETURNING key
+                        """,
+                        (
+                            State.IN_PROGRESS.value, request_hash, ttl_seconds,
+                            key, State.IN_PROGRESS.value, request_hash,
+                        ),
+                    ).fetchone(),
+                    what,
+                )
+                record = run_statement(lambda: self._get(conn, key), what)
+                return Claim(won=row is not None, record=record)
         except psycopg.Error as exc:
             raise StoreError(f"postgres claim failed for {key!r}: {exc}") from exc
 

@@ -57,6 +57,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from ..errors import StoreError
+from ._contention import run_statement
 from .base import (
     LIKE_ESCAPE,
     Claim,
@@ -193,42 +194,53 @@ class MySQLStore:
         check_key_length(key, self.max_key_length, "mysql")
         try:
             with self._connect() as conn, conn.cursor() as cur:
-                try:
-                    cur.execute(
-                        "INSERT INTO justonce_keys "
-                        "(`key`, state, request_hash, created_at, updated_at, expires_at) "
-                        f"VALUES (%s, %s, %s, {_NOW}, {_NOW}, {_NOW} + %s)",
-                        (key, State.IN_PROGRESS.value, request_hash, ttl_seconds),
-                    )
+                what = f"mysql claim of {key!r}"
+                if run_statement(lambda: self._inserted(cur, key, request_hash, ttl_seconds), what):
                     return Claim(won=True, record=self._get(cur, key))
-                except pymysql.err.IntegrityError as exc:
-                    if exc.args[0] != ER.DUP_ENTRY:
-                        raise
 
                 # `request_hash = %s` is the divergence guard: without it this
                 # UPDATE overwrites the stored hash and a different payload
                 # inherits the key. The version bump in `attempts` also means
                 # the row always changes, so the count is 1 for a winner whether
                 # or not the connection counts found rows or changed rows.
-                cur.execute(
-                    "UPDATE justonce_keys "
-                    f"SET state = %s, request_hash = %s, updated_at = {_NOW}, "
-                    f"expires_at = {_NOW} + %s, attempts = attempts + 1, response = NULL "
-                    "WHERE `key` = %s AND state = %s AND request_hash = %s "
-                    f"AND expires_at IS NOT NULL AND expires_at < {_NOW}",
-                    (
-                        State.IN_PROGRESS.value,
-                        request_hash,
-                        ttl_seconds,
-                        key,
-                        State.IN_PROGRESS.value,
-                        request_hash,
+                run_statement(
+                    lambda: cur.execute(
+                        "UPDATE justonce_keys "
+                        f"SET state = %s, request_hash = %s, updated_at = {_NOW}, "
+                        f"expires_at = {_NOW} + %s, attempts = attempts + 1, response = NULL "
+                        "WHERE `key` = %s AND state = %s AND request_hash = %s "
+                        f"AND expires_at IS NOT NULL AND expires_at < {_NOW}",
+                        (
+                            State.IN_PROGRESS.value,
+                            request_hash,
+                            ttl_seconds,
+                            key,
+                            State.IN_PROGRESS.value,
+                            request_hash,
+                        ),
                     ),
+                    what,
                 )
                 won = cur.rowcount == 1
                 return Claim(won=won, record=self._get(cur, key))
         except pymysql.err.Error as exc:
             raise StoreError(f"mysql claim failed for {key!r}: {exc}") from exc
+
+    @staticmethod
+    def _inserted(cur: Any, key: str, request_hash: str, ttl_seconds: float) -> bool:
+        """Try the claiming insert. False when the key is already taken."""
+        try:
+            cur.execute(
+                "INSERT INTO justonce_keys "
+                "(`key`, state, request_hash, created_at, updated_at, expires_at) "
+                f"VALUES (%s, %s, %s, {_NOW}, {_NOW}, {_NOW} + %s)",
+                (key, State.IN_PROGRESS.value, request_hash, ttl_seconds),
+            )
+        except pymysql.err.IntegrityError as exc:
+            if exc.args[0] != ER.DUP_ENTRY:
+                raise
+            return False
+        return True
 
     def complete(self, key: str, response: Any, *, retention_seconds: float | None = None) -> None:
         self._terminal(key, State.SUCCEEDED, response, retention_seconds)
