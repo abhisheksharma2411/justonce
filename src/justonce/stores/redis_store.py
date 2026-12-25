@@ -148,7 +148,7 @@ return out
 
 #: KEYS: record. ARGV: attempts, updated_at, ttl.
 #:
-#: Compared as numbers, like `_IS_UNKNOWN_SINCE` does.
+#: Compared as numbers, like `_IS_UNCHANGED` does.
 _RENEW = (
     _NOW
     + """
@@ -163,18 +163,22 @@ return 1
 """
 )
 
-#: Refuses unless the record is the ``UNKNOWN`` one last written at `seen`.
-#: Compared as numbers: Python and Lua do not spell the same float alike.
-_IS_UNKNOWN_SINCE = """
-local function is_unknown_since(rec, seen)
-  return redis.call('HGET', rec, 'state') == 'unknown'
-    and tonumber(redis.call('HGET', rec, 'updated_at')) == tonumber(seen)
+#: Whether the record is still the one that was read. An absent state asks for
+#: nothing, and absent attempts are not compared. Compared as numbers: Python and
+#: Lua do not spell the same float alike.
+_IS_UNCHANGED = """
+local function is_unchanged(rec, state, updated_at, attempts)
+  if state == '' then return true end
+  return redis.call('HGET', rec, 'state') == state
+    and tonumber(redis.call('HGET', rec, 'updated_at')) == tonumber(updated_at)
+    and (attempts == ''
+      or tonumber(redis.call('HGET', rec, 'attempts')) == tonumber(attempts))
 end
 """
 
 #: KEYS: record, unknown index, terminal index.
-#: ARGV: key, state, response-or-sentinel, retention-or-sentinel,
-#: unknown-since-or-sentinel.
+#: ARGV: key, state, response-or-sentinel, retention-or-sentinel, then what
+#: `is_unchanged` takes.
 #:
 #: `expires_at` is rewritten rather than left alone. A terminal record still
 #: carrying its claim lease would be swept one claim-TTL after it was written,
@@ -182,7 +186,7 @@ end
 #: the effect again.
 _TERMINAL = (
     _NOW
-    + _IS_UNKNOWN_SINCE
+    + _IS_UNCHANGED
     + """
 local rec, unknown_idx, terminal_idx = KEYS[1], KEYS[2], KEYS[3]
 local key, state, response, retention = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
@@ -190,7 +194,7 @@ local key, state, response, retention = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
 if redis.call('EXISTS', rec) == 0 then
   return 0
 end
-if ARGV[5] ~= '' and not is_unknown_since(rec, ARGV[5]) then
+if not is_unchanged(rec, ARGV[5], ARGV[6], ARGV[7]) then
   return 0
 end
 
@@ -203,7 +207,11 @@ else
   redis.call('HSET', rec, 'response', response)
 end
 
-redis.call('ZREM', unknown_idx, key)
+if state == 'unknown' then
+  redis.call('ZADD', unknown_idx, now, key)
+else
+  redis.call('ZREM', unknown_idx, key)
+end
 if retention == '' then
   -- No retention means never swept, enforced by absence from the index
   -- rather than by a condition inside sweep.
@@ -219,12 +227,12 @@ return 1
 )
 
 #: KEYS: record, unknown index, terminal index.
-#: ARGV: key, unknown-since-or-sentinel.
+#: ARGV: key, then what `is_unchanged` takes.
 _RELEASE = (
-    _IS_UNKNOWN_SINCE
+    _IS_UNCHANGED
     + """
 local rec, unknown_idx, terminal_idx = KEYS[1], KEYS[2], KEYS[3]
-if ARGV[2] ~= '' and not is_unknown_since(rec, ARGV[2]) then
+if not is_unchanged(rec, ARGV[2], ARGV[3], ARGV[4]) then
   return 0
 end
 redis.call('DEL', rec)
@@ -306,6 +314,14 @@ end
 return out
 """
 )
+
+
+#: What `is_unchanged` takes when any record will do.
+_ANY = [_ABSENT, _ABSENT, _ABSENT]
+
+
+def _unknown_since(updated_at: float) -> list[Any]:
+    return [State.UNKNOWN.value, repr(updated_at), _ABSENT]
 
 
 class RedisStore:
@@ -447,7 +463,7 @@ class RedisStore:
         if terminal:
             self._terminal(key, State.FAILED, None, retention_seconds)
             return
-        self._run(self._release_script, self._index_keys(key), [key, _ABSENT])
+        self._run(self._release_script, self._index_keys(key), [key, *_ANY])
 
     def _terminal(
         self,
@@ -455,17 +471,33 @@ class RedisStore:
         state: State,
         response: Any,
         retention_seconds: float | None,
-        unknown_since: float | None = None,
+        unchanged: list[Any] | None = None,
     ) -> bool:
         encoded = json.dumps(response) if response is not None else _ABSENT
         retention = _ABSENT if retention_seconds is None else str(retention_seconds)
-        seen = _ABSENT if unknown_since is None else repr(unknown_since)
         written = self._run(
             self._terminal_script,
             self._index_keys(key),
-            [key, state.value, encoded, retention, seen],
+            [key, state.value, encoded, retention, *(unchanged or _ANY)],
         )
         return int(written) == 1
+
+    def write_outcome(
+        self,
+        seen: Record,
+        state: State | None,
+        response: Any = None,
+        *,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.FencedStore`."""
+        unchanged = [seen.state.value, repr(seen.updated_at), seen.attempts]
+        if state is not None:
+            return self._terminal(seen.key, state, response, retention_seconds, unchanged)
+        released = self._run(
+            self._release_script, self._index_keys(seen.key), [seen.key, *unchanged]
+        )
+        return int(released) == 1
 
     def complete_unknown(
         self,
@@ -477,13 +509,13 @@ class RedisStore:
     ) -> bool:
         """See `justonce.stores.base.ResolvableStore`."""
         return self._terminal(
-            key, State.SUCCEEDED, response, retention_seconds, unknown_since=updated_at
+            key, State.SUCCEEDED, response, retention_seconds, _unknown_since(updated_at)
         )
 
     def release_unknown(self, key: str, *, updated_at: float) -> bool:
         """See `justonce.stores.base.ResolvableStore`."""
         released = self._run(
-            self._release_script, self._index_keys(key), [key, repr(updated_at)]
+            self._release_script, self._index_keys(key), [key, *_unknown_since(updated_at)]
         )
         return int(released) == 1
 

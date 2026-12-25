@@ -133,6 +133,18 @@ def _s(value: str) -> dict[str, str]:
 _UNKNOWN_SINCE = "#state = :unknown AND updated_at = :seen"
 
 
+#: Holds while a record is the one that was read. See `FencedStore`.
+_UNCHANGED = "#state = :seen_state AND attempts = :seen_attempts AND updated_at = :seen_at"
+
+
+def _unchanged_values(seen: Record) -> dict[str, dict[str, str]]:
+    return {
+        ":seen_state": _s(seen.state.value),
+        ":seen_attempts": {"N": str(seen.attempts)},
+        ":seen_at": _n(cast("float", seen.updated_at)),
+    }
+
+
 class _DynamoClock:
     """DynamoDB's clock, from ``Date`` headers, extrapolated monotonically.
 
@@ -456,6 +468,7 @@ class DynamoDBStore:
         response: Any,
         retention_seconds: float | None,
         unknown_since: float | None = None,
+        seen: Record | None = None,
     ) -> bool:
         # `expires_at` is rewritten, never left alone: a terminal record still
         # holding its claim lease would be swept one claim-TTL after it was
@@ -464,7 +477,12 @@ class DynamoDBStore:
         names = {"#state": "state", "#unresolved": UNRESOLVED}
         values: dict[str, Any] = {":state": _s(state.value), ":now": _n(now)}
         sets = ["#state = :state", "updated_at = :now"]
-        removes = ["#unresolved"]
+        removes = []
+        if state is State.UNKNOWN:
+            sets.append("#unresolved = :unresolved")
+            values[":unresolved"] = _s(_UNRESOLVED_VALUE)
+        else:
+            removes.append("#unresolved")
         names["#response"] = "response"
         if response is None:
             removes.append("#response")
@@ -484,6 +502,9 @@ class DynamoDBStore:
         if unknown_since is not None:
             condition = _UNKNOWN_SINCE
             values.update({":unknown": _s(State.UNKNOWN.value), ":seen": _n(unknown_since)})
+        elif seen is not None:
+            condition = _UNCHANGED
+            values.update(_unchanged_values(seen))
         updated = self._update(
             key,
             condition,
@@ -492,6 +513,19 @@ class DynamoDBStore:
             ExpressionAttributeValues=values,
         )
         return updated is not None
+
+    def write_outcome(
+        self,
+        seen: Record,
+        state: State | None,
+        response: Any = None,
+        *,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.FencedStore`."""
+        if state is not None:
+            return self._terminal(seen.key, state, response, retention_seconds, seen=seen)
+        return self._delete_if(seen.key, _UNCHANGED, _unchanged_values(seen))
 
     def complete_unknown(
         self,
@@ -508,17 +542,22 @@ class DynamoDBStore:
 
     def release_unknown(self, key: str, *, updated_at: float) -> bool:
         """See `justonce.stores.base.ResolvableStore`."""
+        return self._delete_if(
+            key,
+            _UNKNOWN_SINCE,
+            {":unknown": _s(State.UNKNOWN.value), ":seen": _n(updated_at)},
+        )
+
+    def _delete_if(self, key: str, condition: str, values: dict[str, Any]) -> bool:
+        """Delete the record if `condition` holds. Whether it did."""
         try:
             self._call(
                 "delete_item",
                 TableName=self.table_name,
                 Key=self._key(key),
-                ConditionExpression=_UNKNOWN_SINCE,
+                ConditionExpression=condition,
                 ExpressionAttributeNames={"#state": "state"},
-                ExpressionAttributeValues={
-                    ":unknown": _s(State.UNKNOWN.value),
-                    ":seen": _n(updated_at),
-                },
+                ExpressionAttributeValues=values,
             )
         except ClientError as exc:
             if _code(exc) == "ConditionalCheckFailedException":

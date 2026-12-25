@@ -668,9 +668,10 @@ def test_a_claim_whose_answer_is_lost_is_not_sent_again(server: Any, proxy: Prox
     assert (record.state, record.attempts) == (State.IN_PROGRESS, 1)
 
 
-def test_an_outcome_whose_answer_is_lost_is_left_for_reconciliation(
+def test_an_outcome_whose_answer_is_lost_stays_as_it_was_written(
     server: Any, proxy: Proxy
 ) -> None:
+    """The call raises, because it cannot know. The record is right, and is kept."""
     store = server.store(proxy.dsn, max_idle_connections=1)
     ran: list[int] = []
 
@@ -682,7 +683,8 @@ def test_an_outcome_whose_answer_is_lost_is_left_for_reconciliation(
     with pytest.raises(Exception):  # noqa: B017 - the driver's own error
         Idempotent(store).run("k", effect)
     assert ran == [1]
-    assert store.lookup("k").state is State.UNKNOWN
+    record = store.lookup("k")
+    assert (record.state, record.response) == (State.SUCCEEDED, "charged")
 
 
 def test_a_release_whose_answer_is_lost_is_not_sent_again(server: Any, proxy: Proxy) -> None:

@@ -186,6 +186,10 @@ def _insert(vendor: str) -> str:
     )
 
 
+#: Holds while a record is the one that was read. See `FencedStore`.
+_UNCHANGED = "AND state = %s AND attempts = %s AND updated_at = %s"
+
+
 class DjangoStore:
     """Store backed by a Django database connection.
 
@@ -474,6 +478,24 @@ class DjangoStore:
         with self._conn.cursor() as cur:
             cur.execute(f"DELETE FROM {TABLE} WHERE {self._key_col} = %s", [key])
 
+    def write_outcome(
+        self,
+        seen: Record,
+        state: State | None,
+        response: Any = None,
+        *,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.FencedStore`."""
+        if state is None:
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    f"DELETE FROM {TABLE} WHERE {self._key_col} = %s {_UNCHANGED}",
+                    [seen.key, seen.state.value, seen.attempts, seen.updated_at],
+                )
+                return bool(cur.rowcount == 1)
+        return self._terminal(seen.key, state, response, retention_seconds, seen=seen)
+
     def complete_unknown(
         self,
         key: str,
@@ -646,6 +668,7 @@ class DjangoStore:
         response: Any,
         retention_seconds: float | None = None,
         unknown_since: float | None = None,
+        seen: Record | None = None,
     ) -> bool:
         # `expires_at` is replaced, never left alone — see the note in the
         # SQLite store. A terminal record still holding its claim lease gets
@@ -663,6 +686,9 @@ class DjangoStore:
         if unknown_since is not None:
             guard = " AND state = %s AND updated_at = %s"
             params += [State.UNKNOWN.value, unknown_since]
+        elif seen is not None:
+            guard = f" {_UNCHANGED}"
+            params += [seen.state.value, seen.attempts, seen.updated_at]
         with self._conn.cursor() as cur:
             cur.execute(
                 f"UPDATE {TABLE} SET state = %s, response = %s, updated_at = {now_sql}, "

@@ -115,6 +115,12 @@ _COLUMNS = "`key`, state, request_hash, response, attempts, created_at, updated_
 _ESCAPE_LITERAL = "'" + LIKE_ESCAPE * 2 + "'"
 
 
+#: Holds while a record is the one that was read. See `FencedStore`. MySQL counts
+#: the rows an update changed, not the ones it matched. An outcome always moves
+#: the state away from the one matched here, so the two are the same.
+_UNCHANGED = "AND state = %s AND attempts = %s AND updated_at = %s"
+
+
 class _PyMySQL:
     """What `Connections` needs to know about PyMySQL.
 
@@ -313,6 +319,24 @@ class MySQLStore(KeepsConnections):
         with self._connections.use() as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM justonce_keys WHERE `key` = %s", (key,))
 
+    def write_outcome(
+        self,
+        seen: Record,
+        state: State | None,
+        response: Any = None,
+        *,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.FencedStore`."""
+        if state is None:
+            with self._connections.use() as conn, conn.cursor() as cur:
+                cur.execute(
+                    f"DELETE FROM justonce_keys WHERE `key` = %s {_UNCHANGED}",
+                    (seen.key, seen.state.value, seen.attempts, seen.updated_at),
+                )
+                return bool(cur.rowcount == 1)
+        return self._terminal(seen.key, state, response, retention_seconds, seen=seen)
+
     def complete_unknown(
         self,
         key: str,
@@ -447,6 +471,7 @@ class MySQLStore(KeepsConnections):
         response: Any,
         retention_seconds: float | None,
         unknown_since: float | None = None,
+        seen: Record | None = None,
     ) -> bool:
         # `expires_at` is replaced, never left alone: a terminal record still
         # holding its claim lease would be swept one claim-TTL after it was
@@ -460,6 +485,9 @@ class MySQLStore(KeepsConnections):
         if unknown_since is not None:
             guard = " AND state = %s AND updated_at = %s"
             params += [State.UNKNOWN.value, unknown_since]
+        elif seen is not None:
+            guard = f" {_UNCHANGED}"
+            params += [seen.state.value, seen.attempts, seen.updated_at]
         with self._connections.use() as conn, conn.cursor() as cur:
             cur.execute(
                 f"UPDATE justonce_keys SET state = %s, response = %s, updated_at = {_NOW}, "

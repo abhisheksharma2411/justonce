@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A job that lost its key could delete the next caller's claim.** `complete`,
+  `fail` and `mark_unknown` found the record by its key alone. A job whose lease
+  ran out, and whose effect then raised, released the key while the next caller
+  was running, and a third caller ran the effect beside them. It also deleted a
+  success that was already recorded, so the next retry ran the effect again.
+  Reproduced on every bundled store, with both engines.
+
+  An outcome is now written over the claim it belongs to, in one atomic
+  statement. A job that lost its key never releases it. A late success is still
+  recorded, and so is a late failure or `UNKNOWN` that says more than the record
+  does. See "When a job ends after somebody took its key" in the README.
+
+  **What may look different:** `Hooks.lease_lost` can now fire without
+  `renew_for_seconds`, when the effect ends. An outcome that was written although
+  its answer got lost stays `SUCCEEDED` and is no longer turned into `UNKNOWN`; the
+  call still raises.
+
+  Stores opt in with one new optional method, `FencedStore.write_outcome`. Every
+  bundled store has it, and the conformance suite tests it. A store without it
+  keeps working. A subclass that overrides `complete`, `fail` or `mark_unknown` is
+  treated as one without it, so that its override is still called.
+
 - **Under `FAIL_OPEN`, a database busy with a key was treated as a database that
   was down, and the effect ran beside whoever held the key.** On MySQL and
   MariaDB that needed nothing unusual: when a key is released, the `INSERT`s
