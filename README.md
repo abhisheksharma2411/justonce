@@ -315,7 +315,8 @@ class Metrics(justonce.Hooks):
 justonce.configure(store, hooks=Metrics())
 ```
 
-`claim_conflict` and `key_reuse` are there too. `key_reuse` is never routine: it
+`claim_conflict`, `key_reuse` and `lease_lost` are there too. `lease_lost` belongs to
+[renewal](#effects-that-can-outlast-their-lease). `key_reuse` is never routine: it
 means two distinct intents derived one key, so one of them is about to be
 treated as a replay of the other and never applied.
 
@@ -776,11 +777,66 @@ Two things worth knowing before you reach for these:
   usually takes.** The check here only refuses a lease that is already expired
   (`ttl_seconds <= 0`). Nothing can tell from the outside that 30 seconds is
   too short for a call that hangs for 90, and a lease expiring under a live
-  holder is how one effect becomes two.
+  holder is how one effect becomes two. If you can't enforce a timeout, see the
+  next section.
 * **Different TTLs at different call sites for the same key are safe.** Reclaim
   compares the `expires_at` the *holder* wrote, so a caller passing a short TTL
   cannot decide that someone else's long lease has expired. Its own TTL only
   sets the new expiry if it wins.
+
+### Effects that can outlast their lease
+
+When you can't put a firm timeout on the effect, renew the lease while it runs:
+
+```python
+engine = Idempotent(
+    store,
+    ttl_seconds=60,             # a crashed worker loses its key within a minute
+    renew_for_seconds=2 * 3600, # a slow one keeps it, for up to two hours
+)
+```
+
+A background thread renews the lease every 20 seconds here, a third of
+`ttl_seconds`, until the effect ends. A second caller finds a live claim however
+long that takes, and if the process dies, the renewals die with it. It is off by
+default, because it costs one short-lived thread per effect. `AsyncIdempotent`
+takes the same option.
+
+**The limit is not optional.** A process whose effect hangs is still alive, so
+without a limit it would hold its key until somebody noticed. At
+`renew_for_seconds` after the claim the lease ends, and another caller may take
+the key. Make it longer than the effect can ever take.
+
+**The effect is never stopped.** It can lose its key while still running: the
+limit was reached, the store was unreachable for a whole `ttl_seconds`, or
+somebody took the key after such a gap. Then `Hooks.lease_lost` fires, at that
+moment and from the renewal thread, and another caller may already be running the
+effect too. Alert on it: it is `justonce_lease_lost_total` in Prometheus and an
+error in `LoggingHooks`. When the effect does end:
+
+* If it succeeded, that is recorded, over whatever the key holds by then.
+* If it raised, the key is not released, since the claim may be somebody else's.
+  A retry can take it once the lease has run out. With `retry_on_failure=False`
+  the failure is recorded as usual.
+
+A renewal extends a lease only if the claim is still the same one and still in
+progress, in one atomic write, so it can't revive a key that somebody else took.
+
+Every bundled store can renew, except where another thread cannot see the claim.
+There it raises `UnsupportedByStore` instead of running without renewals:
+
+* `DjangoStore` inside `transaction.atomic()`, or with `AUTOCOMMIT` off: the claim
+  is not committed yet. This is checked on each call, before anything is claimed.
+* `DjangoStore` and `SQLAlchemyStore` on in-memory SQLite, and a SQLAlchemy engine
+  with a `StaticPool`. `SqliteStore(":memory:")` is fine.
+
+A store of your own that has no `renew` method keeps working without the option,
+and is refused with it when the engine is built. See `RenewableStore`.
+
+With an async driver (a native `AsyncStore`) the renewals share the event loop, so
+an effect that blocks the loop blocks them too. An effect that holds a write lock
+on the store's own SQLite file has the same problem. uWSGI runs no background
+threads unless `enable-threads` is set.
 
 ### Django: the transaction trap
 
@@ -892,6 +948,7 @@ Writing your own store? Declare `max_key_length` if your key column has a fixed 
 | Effect raised a transient error | Claim released; a later attempt may retry |
 | Effect raised a permanent error | Key burned; no retry |
 | Holder died mid-flight | Claim reclaimable once its lease expires |
+| Effect still running when its lease expires | Another caller can run it too, unless `renew_for_seconds` is set |
 
 Each row is a test in [`tests/test_exactly_once.py`](tests/test_exactly_once.py). If a guarantee isn't defended by a test that fails when you remove the logic, it isn't a guarantee.
 

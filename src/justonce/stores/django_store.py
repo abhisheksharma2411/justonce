@@ -36,7 +36,7 @@ import json
 from collections.abc import Sequence
 from typing import Any, Callable, Literal, TypeVar
 
-from ..errors import AmbientTransactionError, StoreBusyError, StoreError
+from ..errors import AmbientTransactionError, StoreBusyError, StoreError, UnsupportedByStore
 from ._contention import Contention, contention, run_statement
 from .base import (
     LIKE_ESCAPE,
@@ -409,6 +409,60 @@ class DjangoStore:
                 raise
             return False
         return True
+
+    def check_renewable(self) -> None:
+        """Refuse the two cases where another thread cannot see the claim.
+
+        Django gives each thread a connection of its own, and the renewal runs
+        beside the effect. Inside ``atomic()`` the claim is not committed yet,
+        and an in-memory SQLite database belongs to one connection.
+
+        Not `in_ambient_transaction`, which opens the connection to find out.
+        This runs when the engine is built, often before the database is
+        reachable, and a connection that is not open has no transaction.
+        """
+        conn = self._conn
+        autocommit = conn.autocommit if conn.connection else conn.settings_dict["AUTOCOMMIT"]
+        if not autocommit:  # `atomic()` turns it off too
+            raise UnsupportedByStore(
+                self,
+                f"lease renewal inside a transaction on {self.using!r}",
+                reason="The claim is not committed, so the renewal, on a connection of its "
+                "own, cannot see it. Until then no other caller can take the key over "
+                "either. Use an engine without renew_for_seconds here, or a separate "
+                "database alias.",
+            )
+        if self.vendor == "sqlite" and conn.is_in_memory_db():
+            raise UnsupportedByStore(
+                self,
+                "lease renewal on in-memory SQLite",
+                reason="Every thread would get a database of its own. Use a file.",
+            )
+
+    def renew(self, claimed: Record, ttl_seconds: float) -> bool:
+        """See `justonce.stores.base.RenewableStore`."""
+        conn = self._conn
+        # A thread the engine started has no connection until this opens one,
+        # and nobody would close it: Django does that at the end of a request,
+        # on the request's own thread.
+        opened_here = conn.connection is None
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"UPDATE {TABLE} SET expires_at = {_NOW[self.vendor]} + %s "
+                    f"WHERE {self._key_col} = %s AND state = %s "
+                    "AND attempts = %s AND updated_at = %s",
+                    [
+                        ttl_seconds, claimed.key, State.IN_PROGRESS.value,
+                        claimed.attempts, claimed.updated_at,
+                    ],
+                )
+                return bool(cur.rowcount == 1)
+        except Exception as exc:
+            raise StoreError(f"django renewal failed for {claimed.key!r}: {exc}") from exc
+        finally:
+            if opened_here:
+                conn.close()
 
     def complete(self, key: str, response: Any, *, retention_seconds: float | None = None) -> None:
         self._terminal(key, State.SUCCEEDED, response, retention_seconds)

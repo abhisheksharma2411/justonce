@@ -146,6 +146,23 @@ return out
 """
 )
 
+#: KEYS: record. ARGV: attempts, updated_at, ttl.
+#:
+#: Compared as numbers, like `_IS_UNKNOWN_SINCE` does.
+_RENEW = (
+    _NOW
+    + """
+local rec = KEYS[1]
+if redis.call('HGET', rec, 'state') ~= 'in_progress'
+   or tonumber(redis.call('HGET', rec, 'attempts')) ~= tonumber(ARGV[1])
+   or tonumber(redis.call('HGET', rec, 'updated_at')) ~= tonumber(ARGV[2]) then
+  return 0
+end
+redis.call('HSET', rec, 'expires_at', tostring(store_now() + tonumber(ARGV[3])))
+return 1
+"""
+)
+
 #: Refuses unless the record is the ``UNKNOWN`` one last written at `seen`.
 #: Compared as numbers: Python and Lua do not spell the same float alike.
 _IS_UNKNOWN_SINCE = """
@@ -345,6 +362,7 @@ class RedisStore:
         self._claim_script = register(_CLAIM)
         self._terminal_script = register(_TERMINAL)
         self._release_script = register(_RELEASE)
+        self._renew_script = register(_RENEW)
         self._mark_unknown_script = register(_MARK_UNKNOWN)
         self._sweep_script = register(_SWEEP)
         self._unresolved_script = register(_UNRESOLVED)
@@ -412,6 +430,15 @@ class RedisStore:
         )
         won = self._text(result[0]) == "1"
         return Claim(won=won, record=self._record(key, result[1:]))
+
+    def renew(self, claimed: Record, ttl_seconds: float) -> bool:
+        """See `justonce.stores.base.RenewableStore`."""
+        renewed = self._run(
+            self._renew_script,
+            self._index_keys(claimed.key)[:1],
+            [claimed.attempts, repr(claimed.updated_at), ttl_seconds],
+        )
+        return int(renewed) == 1
 
     def complete(self, key: str, response: Any, *, retention_seconds: float | None = None) -> None:
         self._terminal(key, State.SUCCEEDED, response, retention_seconds)

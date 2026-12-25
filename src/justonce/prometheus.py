@@ -104,6 +104,10 @@ class PrometheusHooks(Hooks):
             "ran_unguarded",
             "Effects run with no claim because the store was down (FAIL_OPEN).",
         )
+        self._lease_lost = counter(
+            "lease_lost",
+            "Effects still running when they stopped holding their key (renew_for_seconds).",
+        )
         extra: dict[str, Any] = {} if buckets is None else {"buckets": tuple(buckets)}
         self.effect_duration = client.Histogram(
             f"{prefix}_effect_duration_seconds",
@@ -137,6 +141,9 @@ class PrometheusHooks(Hooks):
 
     def ran_unguarded(self, key: str) -> None:
         self._ran_unguarded.inc()
+
+    def lease_lost(self, key: str) -> None:
+        self._lease_lost.inc()
 
     def effect_finished(self, key: str, duration_seconds: float, ok: bool) -> None:
         (self._ok if ok else self._error).observe(max(duration_seconds, 0.0))

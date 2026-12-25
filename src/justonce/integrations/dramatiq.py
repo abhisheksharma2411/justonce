@@ -114,7 +114,7 @@ def idempotent_actor(
         ttl_seconds: claim lease for this actor. Must exceed the actor's
             ``time_limit`` (Dramatiq's default is ten minutes): a lease that
             expires while the body is still running is a lease another worker
-            can take.
+            can take. An engine with ``renew_for_seconds`` renews it instead.
         retention_seconds: how long the result stays replayable.
 
     **There is deliberately no "burn the key on failure" option.** Dramatiq

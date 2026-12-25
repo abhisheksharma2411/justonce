@@ -239,7 +239,8 @@ def check_windows(ttl_seconds: float, retention_seconds: float) -> None:
     a number that looks generous next to the happy path is not generous next to
     a provider timing out. The lease expiring under a live holder is how one
     effect becomes two, so pick the TTL from the timeout you enforce on the
-    effect, not from how long it usually takes.
+    effect, not from how long it usually takes, or let the engine renew the
+    lease with `renew_for_seconds`.
     """
     if ttl_seconds <= 0:
         raise ValueError(

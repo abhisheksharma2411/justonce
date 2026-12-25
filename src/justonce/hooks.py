@@ -85,6 +85,18 @@ class Hooks:
         longer than the longest replay window, the old table can be retired.
         """
 
+    def lease_lost(self, key: str) -> None:
+        """An effect no longer holds its key, and its outcome is not recorded yet.
+
+        Only with `renew_for_seconds`. Somebody else took the key over, or the
+        lease ran out because the store could not be reached or the limit was
+        passed. The effect is not stopped, and **another caller may now run it
+        too**, so this is the one to alert on.
+
+        Called as soon as it is known and not when the effect returns, because one
+        that hangs never does. That means from another thread than the effect's.
+        """
+
     def ran_unguarded(self, key: str) -> None:
         """An effect ran with no claim behind it — `OnStoreUnavailable.FAIL_OPEN`.
 

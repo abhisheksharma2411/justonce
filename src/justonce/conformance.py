@@ -20,11 +20,19 @@ import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any, cast
 
 from .core import Idempotent
 from .errors import KeyTooLongError
-from .stores.base import QueryableStore, Record, ResolvableStore, State, Store
+from .stores.base import (
+    QueryableStore,
+    Record,
+    RenewableStore,
+    ResolvableStore,
+    State,
+    Store,
+)
 
 TTL = 60.0
 
@@ -541,6 +549,104 @@ class StoreConformanceTests:
         assert len(won) == 1, f"{len(won)} answers were written for one record"
         record = store.lookup("k")
         assert (record is None) == (won == ["released"])
+
+    # -- renewing a live lease, for stores that opt in ------------------------
+    #
+    # A lease of -1 has already run out, so nothing here has to wait for one.
+
+    def _renewable(self, store: Store) -> RenewableStore:
+        """Skip on a store without `RenewableStore`, which is optional."""
+        if not isinstance(store, RenewableStore):
+            try:
+                import pytest
+            except ImportError:  # pragma: no cover - only without pytest
+                return cast(RenewableStore, store)
+            pytest.skip(f"{type(store).__name__} does not implement RenewableStore")
+        return store
+
+    def test_renew_moves_the_lease_and_nothing_else(self) -> None:
+        store = self.make_store()
+        renewable = self._renewable(store)
+        claimed = _found(store.claim("k", "h", TTL).record)
+        assert renewable.renew(claimed, 3600) is True
+        record = _found(store.lookup("k"))
+        assert record.expires_at is not None
+        assert 3000 < record.expires_at - store.now() < 3700
+        assert replace(record, expires_at=claimed.expires_at) == claimed
+
+    def test_a_renewed_lease_keeps_other_callers_out(self) -> None:
+        store = self.make_store()
+        renewable = self._renewable(store)
+        claimed = _found(store.claim("k", "h", ttl_seconds=-1).record)
+        # Lapsed, and nobody has come for it, so it is still this caller's.
+        assert renewable.renew(claimed, 3600) is True
+        assert store.claim("k", "h", TTL).lost, "a renewed claim was taken over"
+
+    def test_renew_never_extends_a_lease_somebody_else_took_over(self) -> None:
+        store = self.make_store()
+        renewable = self._renewable(store)
+        first = _found(store.claim("k", "h", ttl_seconds=-1).record)
+        assert store.claim("k", "h", TTL).won
+        second = _found(store.lookup("k"))
+        assert renewable.renew(first, 3600) is False
+        assert store.lookup("k") == second
+        assert renewable.renew(second, 3600) is True
+
+    def test_renew_never_extends_a_later_claim_of_a_released_key(self) -> None:
+        """Released and claimed again, `attempts` is back at 1."""
+        store = self.make_store()
+        renewable = self._renewable(store)
+        first = _found(store.claim("k", "h", TTL).record)
+        store.fail("k", terminal=False)
+        assert renewable.renew(first, 3600) is False
+        assert store.lookup("k") is None, "a renewal created a record"
+        time.sleep(0.01)
+        store.claim("k", "h", TTL)
+        second = _found(store.lookup("k"))
+        assert renewable.renew(first, 3600) is False
+        assert store.lookup("k") == second
+
+    def test_renew_checks_both_halves_of_the_claim(self) -> None:
+        store = self.make_store()
+        renewable = self._renewable(store)
+        claimed = _found(store.claim("k", "h", TTL).record)
+        assert claimed.updated_at is not None
+        assert not renewable.renew(replace(claimed, attempts=2), 3600)
+        assert not renewable.renew(replace(claimed, updated_at=claimed.updated_at - 5), 3600)
+        assert store.lookup("k") == claimed
+
+    def test_renew_leaves_a_finished_record_alone(self) -> None:
+        store = self.make_store()
+        renewable = self._renewable(store)
+
+        def finish(key: str) -> None:
+            if key == "succeeded":
+                store.complete(key, "real", retention_seconds=TTL)
+            elif key == "failed":
+                store.fail(key, terminal=True)
+            else:
+                store.mark_unknown(key)
+
+        for key in ("succeeded", "failed", "unknown"):
+            claimed = _found(store.claim(key, "h", TTL).record)
+            finish(key)
+            finished = _found(store.lookup(key))
+            assert not renewable.renew(claimed, 3600)
+            # Even for the very attempt the finished record belongs to.
+            assert not renewable.renew(finished, 3600)
+            assert store.lookup(key) == finished
+
+    def test_a_renewal_and_a_takeover_cannot_both_win(self) -> None:
+        """The lease has run out. Either it is renewed or somebody else has it."""
+        store = self.make_store()
+        renewable = self._renewable(store)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for i in range(20):
+                key = f"k{i}"
+                claimed = _found(store.claim(key, "h", ttl_seconds=-1).record)
+                renewed = pool.submit(renewable.renew, claimed, 3600)
+                taken = pool.submit(store.claim, key, "h", 3600)
+                assert renewed.result() is not taken.result().won
 
     # -- ledger query, for stores that opt in (#27) --------------------------
 

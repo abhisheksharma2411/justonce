@@ -23,6 +23,14 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, Callable, TypeVar, cast
 
+from ._renewal import (
+    Renewal,
+    Schedule,
+    ThreadRenewal,
+    check_renew_for,
+    check_renewable,
+    claimed_in_time,
+)
 from .codecs import ResponseCodec
 from .context import call_with_key
 from .errors import (
@@ -44,13 +52,14 @@ from .machine import (
 from .migration import LegacyLookup, Prior, as_prior
 from .namespacing import belongs, check_namespace, scoped, unscoped
 from .reconcile import Action, Applied, Outcome, Plan, ReconciliationProvider, Step, build_plan
-from .stores.base import Claim, Record, ResolvableStore, State, Store
+from .stores.base import Claim, Record, RenewableStore, ResolvableStore, State, Store
 
 T = TypeVar("T")
 
 #: Default claim lease. A claim older than this is presumed abandoned and may be
 #: reclaimed. It must exceed the longest realistic runtime of the effect, or a
-#: slow-but-alive holder gets its claim stolen while still running.
+#: slow-but-alive holder gets its claim stolen while still running. With
+#: `renew_for_seconds` it only has to exceed a few missed renewals.
 DEFAULT_TTL_SECONDS = 15 * 60
 
 #: Default retention for terminal records. This is a *correctness* parameter,
@@ -84,7 +93,8 @@ class Idempotent:
 
     Args:
         store: anything satisfying the `Store` protocol.
-        ttl_seconds: claim lease. Must exceed the effect's worst-case runtime.
+        ttl_seconds: claim lease. Must exceed the effect's worst-case runtime,
+            unless `renew_for_seconds` is given.
         on_in_flight: behaviour when another caller holds the claim.
         wait_timeout: bound for `OnInFlight.WAIT`.
         retention_seconds: how long terminal records are kept for `sweep`.
@@ -108,6 +118,14 @@ class Idempotent:
             runs; returns `True`, `False`, `None` or a `Prior`. For moving off
             a hand-rolled dedup table without a window — see
             `justonce.migration`.
+        renew_for_seconds: keep the lease alive while the effect runs, for at
+            most this long after the claim. `None` (the default) never renews.
+            A background thread per call renews every third of `ttl_seconds`,
+            so a slow effect keeps its key and a dead process still loses it
+            within one `ttl_seconds`. An effect still running at the limit
+            loses its key like any other expired lease; it is not stopped, and
+            `Hooks.lease_lost` reports it. Raises `UnsupportedByStore` for a
+            store that cannot renew. See `RenewableStore`.
     """
 
     def __init__(
@@ -125,10 +143,13 @@ class Idempotent:
         codec: ResponseCodec | None = None,
         store_response: bool = True,
         legacy: LegacyLookup | None = None,
+        renew_for_seconds: float | None = None,
     ) -> None:
         check_windows(ttl_seconds, retention_seconds)
         check_namespace(namespace)
+        check_renew_for(store, renew_for_seconds, ttl_seconds)
         self.store = store
+        self.renew_for_seconds = renew_for_seconds
         self.legacy = legacy
         self.hooks = hooks
         self.namespace = namespace
@@ -192,6 +213,10 @@ class Idempotent:
 
         request_hash = fingerprint(payload)
         stored = scoped(self.namespace, key)
+        renewing = self.renew_for_seconds is not None and ttl < self.renew_for_seconds
+        if renewing:
+            check_renewable(self.store)
+        asked_at = time.monotonic()
         try:
             claim = self.store.claim(stored, request_hash, ttl)
         except BaseException as exc:
@@ -203,30 +228,41 @@ class Idempotent:
         if claim.lost:
             emit(self.hooks, "claim_conflict", key)
             return self._resolve_loser(stored, key, request_hash, claim.record)
+        claimed = claimed_in_time(claim, asked_at, ttl)
 
         if self.legacy is not None:
             prior = self._ask_legacy(stored, key)
             if prior is not None:
                 return self._record_prior(stored, key, prior, retention)
 
+        renewal = self._renew(stored, key, claimed, ttl, asked_at) if renewing else Renewal()
         started = time.monotonic()
         try:
             value = call_with_key(stored, effect)
         except BaseException:
+            renewal.stop()
             # The effect may or may not have applied. `retry_on_failure` says
             # which risk the caller prefers: a possible duplicate on retry, or
             # a possible lost effect. Never guess on their behalf.
-            self.store.fail(
-                stored,
-                terminal=not retry_on_failure,
-                retention_seconds=retention,
-            )
+            #
+            # Releasing deletes the record, whoever holds it. After a lost lease
+            # that can be another caller, running the effect right now, so the
+            # key is left alone: an expired lease is free to a retry as it is.
+            if not (renewal.lost and retry_on_failure):
+                self.store.fail(
+                    stored,
+                    terminal=not retry_on_failure,
+                    retention_seconds=retention,
+                )
             # After the outcome write, so the metric never claims an outcome the
             # ledger does not have.
             emit(self.hooks, "effect_finished", key, time.monotonic() - started, False)
             raise
 
         try:
+            # In here and not above: an interruption while waiting for the
+            # renewal thread must not be taken for an effect that failed.
+            renewal.stop()
             self.store.complete(
                 stored,
                 self.codec.encode(value) if self.store_response else None,
@@ -676,6 +712,20 @@ class Idempotent:
         return True
 
     # -- internals ----------------------------------------------------------
+
+    def _renew(
+        self, stored: str, key: str, claimed: Record | None, ttl: float, asked_at: float
+    ) -> Renewal:
+        """Start renewing the lease of `claimed`. `asked_at` is when it was asked for."""
+        schedule = Schedule(ttl, cast("float", self.renew_for_seconds), asked_at)
+        store = cast("RenewableStore", self.store)
+        try:
+            return ThreadRenewal(store.renew, claimed, schedule, self.hooks, key)
+        except BaseException:
+            # No thread to be had. Nothing has run yet, so give the key back
+            # rather than run without the renewals that were asked for.
+            self.store.fail(stored, terminal=False)
+            raise
 
     def _ask_legacy(self, stored: str, key: str) -> Prior | None:
         """Ask the old system about a key this caller has just claimed.

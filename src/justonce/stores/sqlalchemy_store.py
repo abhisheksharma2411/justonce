@@ -42,7 +42,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, Callable, TypeVar
 
-from ..errors import StoreError
+from ..errors import StoreError, UnsupportedByStore
 from ._contention import run_statement
 from .base import (
     LIKE_ESCAPE,
@@ -58,6 +58,7 @@ try:  # pragma: no cover - import guard
     from sqlalchemy import text
     from sqlalchemy.engine import Engine
     from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.pool import SingletonThreadPool, StaticPool
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
         "SQLAlchemyStore requires SQLAlchemy. Install with: pip install justonce[sqlalchemy]"
@@ -450,6 +451,41 @@ class SQLAlchemyStore:
         if self._d is _MYSQL:
             return bool(result.rowcount == 1)
         return bool(result.rows)
+
+    def check_renewable(self) -> None:
+        """Refuse an engine that gives another thread the wrong connection.
+
+        The renewal runs beside the effect. `SingletonThreadPool`, the default
+        for in-memory SQLite, opens a database per thread, and the claim is not
+        in the new one. `StaticPool` hands every thread the same connection,
+        where one thread's commit ends the other's transaction.
+        """
+        if isinstance(self._engine.pool, (SingletonThreadPool, StaticPool)):
+            pool = type(self._engine.pool).__name__
+            raise UnsupportedByStore(
+                self,
+                f"lease renewal on an engine with a {pool}",
+                reason="It needs a connection of its own to the same database, on another "
+                "thread. For SQLite, use a file.",
+            )
+
+    def renew(self, claimed: Record, ttl_seconds: float) -> bool:
+        """See `justonce.stores.base.RenewableStore`."""
+        result = self._execute(
+            self._sql(
+                "UPDATE justonce_keys SET expires_at = {now} + :ttl "
+                "WHERE {key} = :key AND state = :in_progress "
+                "AND attempts = :attempts AND updated_at = :claimed_at"
+            ),
+            {
+                "ttl": float(ttl_seconds),
+                "key": claimed.key,
+                "in_progress": State.IN_PROGRESS.value,
+                "attempts": claimed.attempts,
+                "claimed_at": claimed.updated_at,
+            },
+        )
+        return result.rowcount == 1
 
     def complete(self, key: str, response: Any, *, retention_seconds: float | None = None) -> None:
         """Record success. See the base protocol."""
