@@ -63,6 +63,7 @@ CLAIM_CONFLICT = "justonce.claim_conflict"
 KEY_REUSE = "justonce.key_reuse"
 UNKNOWN_RECORDED = "justonce.unknown_recorded"
 RAN_UNGUARDED = "justonce.ran_unguarded"
+LEASE_LOST = "justonce.lease_lost"
 
 
 class TracingHooks(Hooks):
@@ -141,10 +142,11 @@ class TracingHooks(Hooks):
         span.set_attribute(ATTR_GUARDED, False)
         span.add_event(RAN_UNGUARDED, attributes={ATTR_KEY: self.display_key(key)})
 
-    # Both of these leave the request worse than it found it, so they mark the
-    # span as well as annotating it: a key collision means an intent will never
-    # be applied, and an unrecorded outcome means someone has to reconcile it
-    # by hand. Neither is visible anywhere else in the trace.
+    # These leave the request worse than it found it, so they mark the span as
+    # well as annotating it: a key collision means an intent will never be
+    # applied, an unrecorded outcome means someone has to reconcile it by hand,
+    # and a lost lease means the effect may be running twice. None is visible
+    # anywhere else in the trace.
 
     def key_reuse(self, key: str) -> None:
         span = self._event(KEY_REUSE, key)
@@ -153,6 +155,10 @@ class TracingHooks(Hooks):
     def unknown_recorded(self, key: str) -> None:
         span = self._event(UNKNOWN_RECORDED, key)
         self._mark_error(span, "the effect ran and its outcome was not recorded")
+
+    def lease_lost(self, key: str) -> None:
+        span = self._event(LEASE_LOST, key)
+        self._mark_error(span, "the effect was still running and lost its key")
 
     # -- helpers ----------------------------------------------------------
 

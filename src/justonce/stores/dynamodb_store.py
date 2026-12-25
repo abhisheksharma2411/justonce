@@ -70,7 +70,7 @@ import json
 import math
 import threading
 import time
-from typing import Any
+from typing import Any, cast
 
 from ..errors import StoreError
 from .base import Claim, Record, State, check_key_length, decode_response
@@ -419,6 +419,23 @@ class DynamoDBStore:
             # condition and the response, which a released claim can do.
             return Claim(won=False, record=self._record(item) if item else self.lookup(key))
         return Claim(won=True, record=self._record(response["Attributes"]))
+
+    def renew(self, claimed: Record, ttl_seconds: float) -> bool:
+        """See `justonce.stores.base.RenewableStore`."""
+        expires = self._now() + ttl_seconds
+        updated = self._update(
+            claimed.key,
+            "#state = :in_progress AND attempts = :attempts AND updated_at = :claimed_at",
+            UpdateExpression="SET expires_at = :expires",
+            ExpressionAttributeNames={"#state": "state"},
+            ExpressionAttributeValues={
+                ":in_progress": _s(State.IN_PROGRESS.value),
+                ":attempts": {"N": str(claimed.attempts)},
+                ":claimed_at": _n(cast("float", claimed.updated_at)),
+                ":expires": _n(expires),
+            },
+        )
+        return updated is not None
 
     def complete(self, key: str, response: Any, *, retention_seconds: float | None = None) -> None:
         self._terminal(key, State.SUCCEEDED, response, retention_seconds)

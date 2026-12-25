@@ -167,10 +167,13 @@ class UnsupportedByStore(JustOnceError):
     an arbitrary subset. Either one gets acted on.
     """
 
-    def __init__(self, store: object, capability: str) -> None:
+    def __init__(self, store: object, capability: str, *, reason: str | None = None) -> None:
         self.capability = capability
         self.store_type = type(store).__name__
         super().__init__(
-            f"{self.store_type} does not support {capability}. Stores opt in by "
-            f"implementing it; see justonce.stores.base for the protocol."
+            f"{self.store_type} does not support {capability}. "
+            + (
+                reason
+                or "Stores opt in by implementing it; see justonce.stores.base for the protocol."
+            )
         )

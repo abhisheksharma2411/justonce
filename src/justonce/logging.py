@@ -62,6 +62,7 @@ DEFAULT_LEVELS: dict[str, int] = {
     "effect_succeeded": logging.DEBUG,
     "effect_failed": logging.WARNING,
     "ran_unguarded": logging.WARNING,
+    "lease_lost": logging.ERROR,
 }
 
 
@@ -126,6 +127,9 @@ class LoggingHooks(Hooks):
 
     def ran_unguarded(self, key: str) -> None:
         self._log("ran_unguarded", key)
+
+    def lease_lost(self, key: str) -> None:
+        self._log("lease_lost", key)
 
     def display_key(self, key: str) -> str:
         """How `key` appears in the log. Override to redact differently."""

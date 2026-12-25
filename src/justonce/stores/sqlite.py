@@ -209,6 +209,24 @@ class SqliteStore:
                 error = StoreBusyError if contention(exc) else StoreError
                 raise error(f"sqlite claim failed for {key!r}: {exc}") from exc
 
+    def renew(self, claimed: Record, ttl_seconds: float) -> bool:
+        """See `justonce.stores.base.RenewableStore`."""
+        with self._lock:
+            try:
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE justonce_keys SET expires_at = {_NOW} + ?
+                     WHERE key = ? AND state = ? AND attempts = ? AND updated_at = ?
+                    """,
+                    (
+                        ttl_seconds, claimed.key, State.IN_PROGRESS.value,
+                        claimed.attempts, claimed.updated_at,
+                    ),
+                )
+            except sqlite3.Error as exc:
+                raise StoreError(f"sqlite renewal failed for {claimed.key!r}: {exc}") from exc
+        return cur.rowcount == 1
+
     def complete(self, key: str, response: Any, *, retention_seconds: float | None = None) -> None:
         self._set_terminal(key, State.SUCCEEDED, response, retention_seconds)
 

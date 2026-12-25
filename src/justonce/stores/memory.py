@@ -113,6 +113,20 @@ class MemoryStore:
 
             return Claim(won=False, record=self._get(key))
 
+    def renew(self, claimed: Record, ttl_seconds: float) -> bool:
+        """See `justonce.stores.base.RenewableStore`."""
+        with self._lock:
+            row = self._rows.get(claimed.key)
+            if (
+                row is None
+                or row["state"] != State.IN_PROGRESS.value
+                or row["attempts"] != claimed.attempts
+                or row["updated_at"] != claimed.updated_at
+            ):
+                return False
+            row["expires_at"] = time.time() + ttl_seconds
+            return True
+
     def complete(self, key: str, response: Any, *, retention_seconds: float | None = None) -> None:
         self._set_terminal(key, State.SUCCEEDED, response, retention_seconds)
 

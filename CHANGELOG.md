@@ -169,6 +169,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`renew_for_seconds`: keep the lease alive while the effect is running.** An
+  effect that outlasted its `ttl_seconds` could be started again by the next
+  caller. With this option on `Idempotent` or `AsyncIdempotent`, a background
+  thread renews the lease every third of `ttl_seconds`, up to the limit given, so
+  `ttl_seconds` can be short and a crashed worker frees its key quickly. It is
+  off by default, and nothing changes without it.
+
+  The effect is never stopped. If it loses its key while still running, the new
+  hook `Hooks.lease_lost` says so (`justonce_lease_lost_total`, an error in
+  `LoggingHooks`, an event on the span in `TracingHooks`), and an effect that then
+  raises no longer releases a key that may be somebody else's.
+
+- **`RenewableStore`**: an optional store protocol, `renew`, that extends a lease
+  in one atomic statement only if the claim is still the same one and still in
+  progress. Every bundled store has it, and the conformance suite tests it on any
+  store that does. An engine refuses `renew_for_seconds` on a store without it, on
+  `DjangoStore` inside `atomic()`, and on in-memory SQLite through Django or
+  SQLAlchemy.
+
 - **`justonce resolve`: settle an `UNKNOWN` record by hand.** When no adapter
   can ask the provider, an operator who checked can record the answer.
   `--applied` completes the record, with an optional JSON `--response` that a

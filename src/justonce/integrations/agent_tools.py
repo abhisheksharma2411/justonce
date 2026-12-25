@@ -219,7 +219,8 @@ def idempotent_tool(
         retry_on_failure: whether a tool that raises may be called again in
             the same run. True (the default) matches how agents use errors: the
             model reads the error and tries again.
-        ttl_seconds: claim lease. Must exceed the tool's worst-case runtime.
+        ttl_seconds: claim lease. Must exceed the tool's worst-case runtime,
+            unless the engine has `renew_for_seconds`.
         retention_seconds: how long a call stays replayable. It should outlive
             the longest run, including one resumed after a crash.
 

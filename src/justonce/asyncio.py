@@ -28,6 +28,15 @@ from collections.abc import Awaitable
 from dataclasses import replace
 from typing import Any, Callable, Protocol, TypeVar, cast, runtime_checkable
 
+from ._renewal import (
+    AsyncRenewal,
+    AsyncThreadRenewal,
+    Schedule,
+    TaskRenewal,
+    ThreadRenewal,
+    check_renew_for,
+    claimed_in_time,
+)
 from .codecs import ResponseCodec
 from .context import await_with_key
 from .core import DEFAULT_RETENTION_SECONDS, DEFAULT_TTL_SECONDS
@@ -137,6 +146,11 @@ class AsyncIdempotent:
 
     `legacy` may be a coroutine function as well as a plain one; its result is
     awaited when it is awaitable. See `justonce.migration`.
+
+    `renew_for_seconds` works as it does there. For a sync store the renewals
+    run on a thread, so an effect that blocks the event loop cannot hold them
+    up; for a native `AsyncStore`, which needs an ``async def renew``, they run
+    on the loop.
     """
 
     def __init__(
@@ -154,9 +168,12 @@ class AsyncIdempotent:
         codec: ResponseCodec | None = None,
         store_response: bool = True,
         legacy: LegacyLookup | None = None,
+        renew_for_seconds: float | None = None,
     ) -> None:
         check_windows(ttl_seconds, retention_seconds)
         check_namespace(namespace)
+        check_renew_for(_unwrapped(store), renew_for_seconds, ttl_seconds)
+        self.renew_for_seconds = renew_for_seconds
         self.legacy = legacy
         if _is_async_store(store):
             self.store: AsyncStore = cast("AsyncStore", store)
@@ -192,6 +209,8 @@ class AsyncIdempotent:
 
         request_hash = fingerprint(payload)
         stored = scoped(self.namespace, key)
+        renewing = self.renew_for_seconds is not None and ttl < self.renew_for_seconds
+        asked_at = time.monotonic()
         try:
             claim = await self.store.claim(stored, request_hash, ttl)
         except BaseException as exc:
@@ -210,28 +229,36 @@ class AsyncIdempotent:
         if claim.lost:
             emit(self.hooks, "claim_conflict", key)
             return await self._resolve_loser(stored, key, request_hash, claim.record)
+        claimed = claimed_in_time(claim, asked_at, ttl)
 
         if self.legacy is not None:
             prior = await self._ask_legacy(stored, key)
             if prior is not None:
                 return await self._record_prior(stored, key, prior, retention)
 
+        renewal = (
+            await self._renew(stored, key, claimed, ttl, asked_at) if renewing else AsyncRenewal()
+        )
         started = time.monotonic()
         try:
             value = await await_with_key(stored, effect)
         except BaseException:
+            await renewal.stop()
             # Includes asyncio.CancelledError: a cancelled effect may have
             # already applied, so the caller's retry_on_failure choice governs
-            # here exactly as it does for any other failure.
-            await self.store.fail(
-                stored,
-                terminal=not retry_on_failure,
-                retention_seconds=retention,
-            )
+            # here exactly as it does for any other failure. A lost lease keeps
+            # the key from being released, as in the sync engine.
+            if not (renewal.lost and retry_on_failure):
+                await self.store.fail(
+                    stored,
+                    terminal=not retry_on_failure,
+                    retention_seconds=retention,
+                )
             emit(self.hooks, "effect_finished", key, time.monotonic() - started, False)
             raise
 
         try:
+            await renewal.stop()
             await self.store.complete(
                 stored,
                 self.codec.encode(value) if self.store_response else None,
@@ -274,6 +301,23 @@ class AsyncIdempotent:
         return found[:limit]
 
     # -- internals ----------------------------------------------------------
+
+    async def _renew(
+        self, stored: str, key: str, claimed: Record | None, ttl: float, asked_at: float
+    ) -> AsyncRenewal:
+        """See `Idempotent._renew`."""
+        schedule = Schedule(ttl, cast("float", self.renew_for_seconds), asked_at)
+        store = _unwrapped(self.store)
+        renew = store.renew
+        if store is self.store:
+            return TaskRenewal(renew, claimed, schedule, self.hooks, key)
+        try:
+            return AsyncThreadRenewal(
+                ThreadRenewal(renew, claimed, schedule, self.hooks, key)
+            )
+        except BaseException:
+            await self.store.fail(stored, terminal=False)
+            raise
 
     async def _ask_legacy(self, stored: str, key: str) -> Prior | None:
         """See `Idempotent._ask_legacy`. Awaits the answer when it is awaitable."""
@@ -364,6 +408,11 @@ class AsyncIdempotent:
                 emit(self.hooks, "duplicate_suppressed", key, settled.record)
                 return replace(settled, record=self._strip(settled.record))
         raise InFlightTimeout(key, self.wait_timeout)
+
+
+def _unwrapped(store: Any) -> Any:
+    """The sync store behind a `ThreadedStore`; any other store as it is."""
+    return store.inner if isinstance(store, ThreadedStore) else store
 
 
 def _is_async_store(store: Any) -> bool:

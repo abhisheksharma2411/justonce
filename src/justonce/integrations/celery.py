@@ -97,7 +97,8 @@ def idempotent_task(
         engine: an `Idempotent`. Defaults to the one `justonce.configure` set.
         ttl_seconds: claim lease for this task. Should exceed the task's
             realistic runtime: a lease that expires while the body is still
-            running is a lease another worker can take.
+            running is a lease another worker can take. An engine with
+            `renew_for_seconds` renews it instead.
         retention_seconds: how long the result stays replayable.
 
     **There is deliberately no "burn the key on failure" option.** Celery owns

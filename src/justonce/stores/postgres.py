@@ -172,6 +172,24 @@ class PostgresStore:
         except psycopg.Error as exc:
             raise StoreError(f"postgres claim failed for {key!r}: {exc}") from exc
 
+    def renew(self, claimed: Record, ttl_seconds: float) -> bool:
+        """See `justonce.stores.base.RenewableStore`."""
+        try:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    f"""
+                    UPDATE justonce_keys SET expires_at = {_NOW} + %s
+                     WHERE key = %s AND state = %s AND attempts = %s AND updated_at = %s
+                    """,
+                    (
+                        ttl_seconds, claimed.key, State.IN_PROGRESS.value,
+                        claimed.attempts, claimed.updated_at,
+                    ),
+                )
+                return bool(cur.rowcount == 1)
+        except psycopg.Error as exc:
+            raise StoreError(f"postgres renewal failed for {claimed.key!r}: {exc}") from exc
+
     def complete(self, key: str, response: Any, *, retention_seconds: float | None = None) -> None:
         self._terminal(key, State.SUCCEEDED, response, retention_seconds)
 

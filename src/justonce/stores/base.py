@@ -276,6 +276,39 @@ class ResolvableStore(Protocol):
 
 
 @runtime_checkable
+class RenewableStore(Protocol):
+    """A store that can extend a live claim's lease while its effect runs.
+
+    What an engine built with `renew_for_seconds` needs. Deliberately **not**
+    part of `Store`, for the reason `BatchClaimStore` gives; every bundled store
+    has it, and an engine refuses at construction to renew on one that does not.
+    A native `AsyncStore` opts in with ``async def renew``.
+
+    A store that can renew in some modes and not in others may also define
+    ``check_renewable()``, which raises `UnsupportedByStore` in the wrong one.
+    It is called when the engine is built, and by `Idempotent` before each claim
+    as well, on the caller's thread.
+    """
+
+    def renew(self, claimed: Record, ttl_seconds: float) -> bool:
+        """Move the lease of `claimed` to `ttl_seconds` from now. Whether it did.
+
+        `claimed` is the record the winning `claim` returned. One atomic
+        statement, on the store's clock, that matches the key, ``IN_PROGRESS``,
+        and the `attempts` and `updated_at` of that claim. Those two change
+        whenever somebody else takes the key, so a renewal cannot extend a lease
+        that is no longer the caller's, or touch a finished record. It must not
+        change either of them itself.
+
+        False when nothing matched: the claim is gone and will not come back.
+        Raise `StoreError` when the store could not answer, which is retried.
+
+        Called from another thread than `claim`, while the effect is running.
+        """
+        ...
+
+
+@runtime_checkable
 class Store(Protocol):
     """Persistence contract for claims and their outcomes.
 

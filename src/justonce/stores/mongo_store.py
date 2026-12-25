@@ -222,6 +222,20 @@ class MongoStore:
             return Claim(won=doc.get("claim_token") == token, record=self._record(doc))
         raise StoreError(f"mongo claim for {key!r} lost the create race repeatedly")
 
+    def renew(self, claimed: Record, ttl_seconds: float) -> bool:
+        """See `justonce.stores.base.RenewableStore`."""
+        mine = {
+            "_id": claimed.key,
+            "state": State.IN_PROGRESS.value,
+            "attempts": claimed.attempts,
+            "updated_at": claimed.updated_at,
+        }
+        pipeline = [{"$set": {"expires_at": {"$add": [_NOW, ttl_seconds]}}}]
+        result = self._write(
+            "renewal", claimed.key, lambda: self._collection.update_one(mine, pipeline)
+        )
+        return bool(result.matched_count == 1)
+
     def complete(self, key: str, response: Any, *, retention_seconds: float | None = None) -> None:
         self._terminal(key, State.SUCCEEDED, response, retention_seconds)
 
