@@ -7,9 +7,9 @@ Requires the ``mysql`` extra and MySQL 8.0 or newer::
     from justonce.stores import MySQLStore
     justonce.configure(MySQLStore("mysql://app:secret@db.internal:3306/payments"))
 
-PyMySQL, a pure-Python driver, over a connection per operation, as
-`PostgresStore` does. `DjangoStore` and `SQLAlchemyStore` also reach MySQL;
-this is for an application that uses neither.
+PyMySQL, a pure-Python driver, with an idle connection kept for the next
+operation, as `PostgresStore` does. `DjangoStore` and `SQLAlchemyStore` also
+reach MySQL; this is for an application that uses neither.
 
 Four things are MySQL's own, and each one breaks the obvious version.
 
@@ -57,6 +57,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from ..errors import StoreError
+from ._connections import DEFAULT_MAX_IDLE, Connections, KeepsConnections, readable
 from ._contention import run_statement
 from .base import (
     LIKE_ESCAPE,
@@ -70,7 +71,7 @@ from .base import (
 
 try:  # pragma: no cover - import guard
     import pymysql
-    from pymysql.constants import ER
+    from pymysql.constants import ER, SERVER_STATUS
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
         "MySQLStore requires PyMySQL. Install with: pip install justonce[mysql]"
@@ -114,7 +115,37 @@ _COLUMNS = "`key`, state, request_hash, response, attempts, created_at, updated_
 _ESCAPE_LITERAL = "'" + LIKE_ESCAPE * 2 + "'"
 
 
-class MySQLStore:
+class _PyMySQL:
+    """What `Connections` needs to know about PyMySQL.
+
+    The driver has no public way to look at its socket or to limit one read.
+    """
+
+    def __init__(self, params: dict[str, Any]) -> None:
+        self.params = params
+
+    def connect(self) -> Any:
+        try:
+            return pymysql.connect(**self.params)
+        except pymysql.err.Error as exc:
+            raise StoreError(f"could not connect to mysql: {exc}") from exc
+
+    def hung_up(self, connection: Any) -> bool:
+        return not connection.open or readable(connection._sock.fileno(), 0)
+
+    def ping(self, connection: Any, timeout: float) -> bool:
+        usual = connection._read_timeout
+        connection._read_timeout = timeout if usual is None else min(usual, timeout)
+        connection.ping(reconnect=False)  # raises when there is no answer
+        connection._read_timeout = usual
+        return True
+
+    def clean(self, connection: Any) -> bool:
+        in_transaction = connection.server_status & SERVER_STATUS.SERVER_STATUS_IN_TRANS
+        return bool(connection.open) and not in_transaction
+
+
+class MySQLStore(KeepsConnections):
     """MySQL-backed store.
 
     Args:
@@ -125,6 +156,11 @@ class MySQLStore:
         connect_args: extra keyword arguments for ``pymysql.connect``, such as
             ``ssl``. ``autocommit``, ``init_command`` and ``charset`` are set by
             the store and cannot be overridden; each is part of its correctness.
+        max_idle_connections: how many connections to keep open between
+            operations, for all threads together. This is not a limit on how
+            many are open at once: an operation that finds none opens its own.
+            0 connects for every operation. See the README on what the server
+            sees.
 
     Raises:
         StoreError: if the existing table's key column compares under a
@@ -143,6 +179,7 @@ class MySQLStore:
         *,
         create_schema: bool = True,
         connect_args: dict[str, Any] | None = None,
+        max_idle_connections: int = DEFAULT_MAX_IDLE,
     ) -> None:
         self._params = _parse_dsn(dsn)
         self._params.update(connect_args or {})
@@ -151,16 +188,17 @@ class MySQLStore:
             charset="utf8mb4",
             init_command="SET time_zone = '+00:00'",
         )
+        self._driver = _PyMySQL(self._params)
+        self._connections = Connections(self._driver, max_idle_connections)
+        # Not kept: a process that only builds the store, such as a server about
+        # to fork its workers, should not hold a connection.
         with self._connect() as conn, conn.cursor() as cur:
             if create_schema:
                 cur.execute(SCHEMA)
             self._refuse_an_inexact_key_column(cur)
 
     def _connect(self) -> Any:
-        try:
-            return pymysql.connect(**self._params)
-        except pymysql.err.Error as exc:
-            raise StoreError(f"could not connect to mysql: {exc}") from exc
+        return self._driver.connect()
 
     @staticmethod
     def _refuse_an_inexact_key_column(cur: Any) -> None:
@@ -186,14 +224,14 @@ class MySQLStore:
 
     def now(self) -> float:
         """The MySQL server's clock. See `justonce.stores.base.Store.now`."""
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._connections.use() as conn, conn.cursor() as cur:
             cur.execute(f"SELECT {_NOW}")
             return float(cur.fetchone()[0])
 
     def claim(self, key: str, request_hash: str, ttl_seconds: float) -> Claim:
         check_key_length(key, self.max_key_length, "mysql")
         try:
-            with self._connect() as conn, conn.cursor() as cur:
+            with self._connections.use() as conn, conn.cursor() as cur:
                 what = f"mysql claim of {key!r}"
                 if run_statement(lambda: self._inserted(cur, key, request_hash, ttl_seconds), what):
                     record = run_statement(lambda: self._get(cur, key), what)
@@ -249,7 +287,7 @@ class MySQLStore:
     def renew(self, claimed: Record, ttl_seconds: float) -> bool:
         """See `justonce.stores.base.RenewableStore`."""
         try:
-            with self._connect() as conn, conn.cursor() as cur:
+            with self._connections.use() as conn, conn.cursor() as cur:
                 cur.execute(
                     f"UPDATE justonce_keys SET expires_at = {_NOW} + %s "
                     "WHERE `key` = %s AND state = %s AND attempts = %s AND updated_at = %s",
@@ -272,7 +310,7 @@ class MySQLStore:
         if terminal:
             self._terminal(key, State.FAILED, None, retention_seconds)
             return
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._connections.use() as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM justonce_keys WHERE `key` = %s", (key,))
 
     def complete_unknown(
@@ -290,7 +328,7 @@ class MySQLStore:
 
     def release_unknown(self, key: str, *, updated_at: float) -> bool:
         """See `justonce.stores.base.ResolvableStore`."""
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._connections.use() as conn, conn.cursor() as cur:
             cur.execute(
                 "DELETE FROM justonce_keys WHERE `key` = %s AND state = %s AND updated_at = %s",
                 (key, State.UNKNOWN.value, updated_at),
@@ -298,7 +336,7 @@ class MySQLStore:
             return bool(cur.rowcount == 1)
 
     def mark_unknown(self, key: str) -> None:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._connections.use() as conn, conn.cursor() as cur:
             cur.execute(
                 f"UPDATE justonce_keys SET state = %s, updated_at = {_NOW}, expires_at = NULL "
                 "WHERE `key` = %s",
@@ -306,7 +344,7 @@ class MySQLStore:
             )
 
     def lookup(self, key: str) -> Record | None:
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._connections.use() as conn, conn.cursor() as cur:
             return self._get(cur, key)
 
     def sweep(self, *, before: float | None = None) -> int:
@@ -314,7 +352,7 @@ class MySQLStore:
         params: list[Any] = [State.SUCCEEDED.value, State.FAILED.value]
         if before is not None:
             params.append(before)
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._connections.use() as conn, conn.cursor() as cur:
             cur.execute(
                 "DELETE FROM justonce_keys WHERE state IN (%s, %s) "
                 f"AND expires_at IS NOT NULL AND expires_at < {cutoff}",
@@ -328,7 +366,7 @@ class MySQLStore:
         if older_than is not None:
             params.append(older_than)
         params.append(limit)
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._connections.use() as conn, conn.cursor() as cur:
             cur.execute(
                 f"SELECT {_COLUMNS} FROM justonce_keys WHERE state = %s "
                 f"AND updated_at <= {cutoff} ORDER BY updated_at ASC LIMIT %s",
@@ -376,7 +414,7 @@ class MySQLStore:
     ) -> list[Record]:
         """See `justonce.stores.base.LedgerQueryStore.query`."""
         where, params = self._filters(prefix, states, since, until)
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._connections.use() as conn, conn.cursor() as cur:
             cur.execute(
                 f"SELECT {_COLUMNS} FROM justonce_keys {where} "
                 "ORDER BY created_at ASC, `key` ASC LIMIT %s",
@@ -394,7 +432,7 @@ class MySQLStore:
         """See `justonce.stores.base.LedgerQueryStore.count_by_state`."""
         where, params = self._filters(prefix, None, since, until)
         counts = {state: 0 for state in State}
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._connections.use() as conn, conn.cursor() as cur:
             cur.execute(f"SELECT state, COUNT(*) FROM justonce_keys {where} GROUP BY state", params)
             for state, n in cur.fetchall():
                 counts[State(state)] = int(n)
@@ -422,7 +460,7 @@ class MySQLStore:
         if unknown_since is not None:
             guard = " AND state = %s AND updated_at = %s"
             params += [State.UNKNOWN.value, unknown_since]
-        with self._connect() as conn, conn.cursor() as cur:
+        with self._connections.use() as conn, conn.cursor() as cur:
             cur.execute(
                 f"UPDATE justonce_keys SET state = %s, response = %s, updated_at = {_NOW}, "
                 f"expires_at = {expiry} WHERE `key` = %s{guard}",
