@@ -169,6 +169,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`PostgresStore` and `MySQLStore` reuse their connection.** They used to open
+  and close one for every operation, two or three times per effect. Above
+  roughly 500 operations a second for long enough, a host ran out of local ports,
+  claims failed, and `FAIL_OPEN` ran the effects without a claim. Each store now
+  keeps one idle connection for the next operation, shared by all its threads.
+  `max_idle_connections` keeps more, or with 0 none, as before. It does not limit
+  how many are open at once, so nothing waits for a connection.
+
+  A dead connection is replaced before a statement is sent. After one was sent, it
+  is never sent again: a claim whose answer was lost raises `StoreError`, as
+  before. A connection that saw an error is closed, and a forked child never
+  touches its parent's.
+
+  **What you may notice:** one idle session on the server for each process that
+  uses the store. `store.close()` or `with store:` closes it, which is optional.
+  psycopg no longer prepares statements on the server for this store, so it works
+  behind PgBouncer in transaction mode.
+
 - **`renew_for_seconds`: keep the lease alive while the effect is running.** An
   effect that outlasted its `ttl_seconds` could be started again by the next
   caller. With this option on `Idempotent` or `AsyncIdempotent`, a background

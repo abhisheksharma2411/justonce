@@ -127,6 +127,39 @@ because `UNIX_TIMESTAMP(NOW())` in a zone with daylight saving is ambiguous for
 the hour the clocks go back, and with autocommit, so no read sees an old
 `REPEATABLE READ` snapshot.
 
+### Connections to Postgres and MySQL
+
+`PostgresStore` and `MySQLStore` keep one idle connection open and use it for
+the next operation, on whatever thread that is. An operation that finds it taken
+opens its own, so callers never wait for a connection. One that is not needed
+afterwards is closed. If many threads use the store at once, keep more:
+
+```python
+PostgresStore(dsn, max_idle_connections=8)   # 0 connects for every operation
+```
+
+What your server sees: up to `max_idle_connections` idle sessions for each
+process that has used the store. Count them against `max_connections`,
+especially with many worker processes. A connection unused for a minute, or ten
+minutes old, is replaced at the next operation, but a process that stops using
+the store keeps its idle connection until it exits, the server ends it, or you
+call `store.close()`. Building a store leaves no connection open.
+
+- **A dead connection** (a restart, a failover, an idle timeout) is noticed
+  before the next statement is sent, and replaced. If the connection drops after
+  a statement was sent, nobody can tell whether the server ran it, so it is not
+  sent again and the error is raised. For a claim that is `StoreError`. The
+  key may be held until its lease runs out.
+- **Forking** is safe. A child process opens its own connections and leaves its
+  parent's alone.
+- **PgBouncer** works in transaction mode. The store uses no prepared statements
+  and no session settings.
+- **`store.close()`**, or `with PostgresStore(dsn) as store:`, closes the idle
+  connections. It is optional.
+
+If you want a real pool with a maximum, use `SQLAlchemyStore` with an `Engine`
+configured the way you like.
+
 ### MongoDB: what a failover can undo
 
 `MongoStore` writes and reads with **majority** concern, whatever the client
@@ -686,17 +719,17 @@ someone else's machine answers a different question. Measure yours:
 ```sh
 justonce bench --engine myapp.idempotency:engine
 #                                       p50          p99          max
-# first run (claim + record)       15.077 ms    20.035 ms    21.596 ms
-# replay (deduplicated)             6.495 ms    11.229 ms    24.044 ms
-# contended (8 callers, 1 key)     27.161 ms    37.083 ms    38.253 ms
+# first run (claim + record)        0.796 ms     1.202 ms     9.412 ms
+# replay (deduplicated)             0.542 ms     0.737 ms     0.785 ms
+# contended (8 callers, 1 key)     19.325 ms    22.679 ms    22.791 ms
 #
-# throughput: 149 runs/s, 8 workers on distinct keys
+# throughput: 2,726 runs/s, 8 workers on distinct keys
 # contended: 20 rounds, each ran the effect exactly once
 ```
 
-That is `PostgresStore` against Postgres 16 in Docker on a laptop, and it is
-not flattering: the store opens a connection per operation, so the first run
-pays for three. `RedisStore` on the same machine was 0.54 ms and `SqliteStore`
+That is `PostgresStore` against Postgres 16 in Docker on a laptop. With
+`max_idle_connections=0`, a new connection for every operation, a first run took
+about 13 ms and a replay 5 ms. `RedisStore` on the same machine was 0.54 ms and `SqliteStore`
 on a local file 0.16 ms.
 
 *First run* is the overhead on every effect that happens; *replay* is the

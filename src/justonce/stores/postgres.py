@@ -16,10 +16,12 @@ to decide who holds a lock just moves the race.
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Sequence
 from typing import Any
 
 from ..errors import StoreError
+from ._connections import DEFAULT_MAX_IDLE, Connections, KeepsConnections, readable
 from ._contention import run_statement
 from .base import (
     LIKE_ESCAPE,
@@ -33,6 +35,7 @@ from .base import (
 
 try:  # pragma: no cover - import guard
     import psycopg
+    from psycopg.pq import ExecStatus, TransactionStatus
     from psycopg.rows import dict_row
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
@@ -80,7 +83,48 @@ _COLUMNS = (
 )
 
 
-class PostgresStore:
+class _Psycopg:
+    """What `Connections` needs to know about psycopg."""
+
+    def __init__(self, dsn: str) -> None:
+        self.dsn = dsn
+
+    def connect(self) -> Any:
+        try:
+            # No server-side prepared statements. psycopg would start using them
+            # on a connection that runs the same statement often, and behind
+            # PgBouncer in transaction mode the next statement can reach a
+            # server that has never seen them.
+            return psycopg.connect(
+                self.dsn, autocommit=True, row_factory=dict_row, prepare_threshold=None
+            )
+        except psycopg.Error as exc:
+            raise StoreError(f"could not connect to postgres: {exc}") from exc
+
+    def hung_up(self, connection: Any) -> bool:
+        return bool(connection.closed) or readable(connection.fileno(), 0)
+
+    def ping(self, connection: Any, timeout: float) -> bool:
+        # Through libpq, because psycopg's own `execute` waits without a limit.
+        pgconn, deadline = connection.pgconn, time.monotonic() + timeout
+        pgconn.send_query(b"SELECT 1")
+        pgconn.flush()
+        answered = False
+        while True:
+            while pgconn.is_busy():
+                if not readable(connection.fileno(), max(0, deadline - time.monotonic())):
+                    return False
+                pgconn.consume_input()
+            result = pgconn.get_result()
+            if result is None:
+                return answered
+            answered = result.status == ExecStatus.TUPLES_OK
+
+    def clean(self, connection: Any) -> bool:
+        return bool(connection.info.transaction_status == TransactionStatus.IDLE)
+
+
+class PostgresStore(KeepsConnections):
     """Postgres-backed store.
 
     Args:
@@ -88,6 +132,11 @@ class PostgresStore:
         create_schema: run `SCHEMA` on construction. Set False and manage the
             table through your own migrations in production — the unique
             constraint on `key` is the mechanism, so it belongs under review.
+        max_idle_connections: how many connections to keep open between
+            operations, for all threads together. This is not a limit on how
+            many are open at once: an operation that finds none opens its own.
+            0 connects for every operation. See the README on what the server
+            sees.
     """
 
     #: Times come from the Postgres server, which is the one clock every host
@@ -99,30 +148,36 @@ class PostgresStore:
     #: error rather than by truncating, so there is nothing to guard here.
     max_key_length: int | None = None
 
-    def __init__(self, dsn: str, *, create_schema: bool = True) -> None:
-        self._dsn = dsn
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        create_schema: bool = True,
+        max_idle_connections: int = DEFAULT_MAX_IDLE,
+    ) -> None:
+        self._driver = _Psycopg(dsn)
+        self._connections = Connections(self._driver, max_idle_connections)
         if create_schema:
+            # Not kept: a process that only builds the store, such as a server
+            # about to fork its workers, should not hold a connection.
             with self._connect() as conn:
                 conn.execute(SCHEMA)
 
     def _connect(self) -> Any:
-        try:
-            return psycopg.connect(self._dsn, autocommit=True, row_factory=dict_row)
-        except psycopg.Error as exc:
-            raise StoreError(f"could not connect to postgres: {exc}") from exc
+        return self._driver.connect()
 
     # -- contract -----------------------------------------------------------
 
     def now(self) -> float:
         """The Postgres server's clock. See `justonce.stores.base.Store.now`."""
-        with self._connect() as conn:
+        with self._connections.use() as conn:
             row = conn.execute(f"SELECT {_NOW} AS now").fetchone()
         return float(row["now"])
 
     def claim(self, key: str, request_hash: str, ttl_seconds: float) -> Claim:
         check_key_length(key, self.max_key_length, "postgres")
         try:
-            with self._connect() as conn:
+            with self._connections.use() as conn:
                 what = f"postgres claim of {key!r}"
                 row = run_statement(
                     lambda: conn.execute(
@@ -175,7 +230,7 @@ class PostgresStore:
     def renew(self, claimed: Record, ttl_seconds: float) -> bool:
         """See `justonce.stores.base.RenewableStore`."""
         try:
-            with self._connect() as conn:
+            with self._connections.use() as conn:
                 cur = conn.execute(
                     f"""
                     UPDATE justonce_keys SET expires_at = {_NOW} + %s
@@ -197,7 +252,7 @@ class PostgresStore:
         if terminal:
             self._terminal(key, State.FAILED, None, retention_seconds)
             return
-        with self._connect() as conn:
+        with self._connections.use() as conn:
             conn.execute("DELETE FROM justonce_keys WHERE key = %s", (key,))
 
     def complete_unknown(
@@ -215,7 +270,7 @@ class PostgresStore:
 
     def release_unknown(self, key: str, *, updated_at: float) -> bool:
         """See `justonce.stores.base.ResolvableStore`."""
-        with self._connect() as conn:
+        with self._connections.use() as conn:
             cur = conn.execute(
                 "DELETE FROM justonce_keys WHERE key = %s AND state = %s AND updated_at = %s",
                 (key, State.UNKNOWN.value, updated_at),
@@ -223,7 +278,7 @@ class PostgresStore:
         return bool(cur.rowcount == 1)
 
     def mark_unknown(self, key: str) -> None:
-        with self._connect() as conn:
+        with self._connections.use() as conn:
             conn.execute(
                 f"""
                 UPDATE justonce_keys
@@ -234,7 +289,7 @@ class PostgresStore:
             )
 
     def lookup(self, key: str) -> Record | None:
-        with self._connect() as conn:
+        with self._connections.use() as conn:
             return self._get(conn, key)
 
     def sweep(self, *, before: float | None = None) -> int:
@@ -242,7 +297,7 @@ class PostgresStore:
         params: list[Any] = [State.SUCCEEDED.value, State.FAILED.value]
         if before is not None:
             params.append(before)
-        with self._connect() as conn:
+        with self._connections.use() as conn:
             cur = conn.execute(
                 f"""
                 DELETE FROM justonce_keys
@@ -260,7 +315,7 @@ class PostgresStore:
         if older_than is not None:
             params.append(older_than)
         params.append(limit)
-        with self._connect() as conn:
+        with self._connections.use() as conn:
             rows = conn.execute(
                 f"""
                 SELECT {_COLUMNS} FROM justonce_keys
@@ -320,7 +375,7 @@ class PostgresStore:
     ) -> list[Record]:
         """See `justonce.stores.base.LedgerQueryStore.query`."""
         where, params = self._filters(prefix, states, since, until)
-        with self._connect() as conn:
+        with self._connections.use() as conn:
             rows = conn.execute(
                 f"SELECT {_COLUMNS} FROM justonce_keys {where} "
                 "ORDER BY created_at ASC, key ASC LIMIT %s",
@@ -337,7 +392,7 @@ class PostgresStore:
     ) -> dict[State, int]:
         """See `justonce.stores.base.LedgerQueryStore.count_by_state`."""
         where, params = self._filters(prefix, None, since, until)
-        with self._connect() as conn:
+        with self._connections.use() as conn:
             rows = conn.execute(
                 f"SELECT state, COUNT(*) AS n FROM justonce_keys {where} GROUP BY state",
                 params,
@@ -370,7 +425,7 @@ class PostgresStore:
         if unknown_since is not None:
             guard = "AND state = %s AND updated_at = %s"
             params += [State.UNKNOWN.value, unknown_since]
-        with self._connect() as conn:
+        with self._connections.use() as conn:
             cur = conn.execute(
                 f"""
                 UPDATE justonce_keys
