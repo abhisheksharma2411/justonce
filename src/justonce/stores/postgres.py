@@ -83,6 +83,10 @@ _COLUMNS = (
 )
 
 
+#: Holds while a record is the one that was read. See `FencedStore`.
+_UNCHANGED = "AND state = %s AND attempts = %s AND updated_at = %s"
+
+
 class _Psycopg:
     """What `Connections` needs to know about psycopg."""
 
@@ -255,6 +259,24 @@ class PostgresStore(KeepsConnections):
         with self._connections.use() as conn:
             conn.execute("DELETE FROM justonce_keys WHERE key = %s", (key,))
 
+    def write_outcome(
+        self,
+        seen: Record,
+        state: State | None,
+        response: Any = None,
+        *,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.FencedStore`."""
+        if state is None:
+            with self._connections.use() as conn:
+                cur = conn.execute(
+                    f"DELETE FROM justonce_keys WHERE key = %s {_UNCHANGED}",
+                    (seen.key, seen.state.value, seen.attempts, seen.updated_at),
+                )
+            return bool(cur.rowcount == 1)
+        return self._terminal(seen.key, state, response, retention_seconds, seen=seen)
+
     def complete_unknown(
         self,
         key: str,
@@ -411,6 +433,7 @@ class PostgresStore(KeepsConnections):
         response: Any,
         retention_seconds: float | None = None,
         unknown_since: float | None = None,
+        seen: Record | None = None,
     ) -> bool:
         # `expires_at` is replaced, never left alone — see the note in the
         # SQLite store. A terminal record still holding its claim lease gets
@@ -425,6 +448,9 @@ class PostgresStore(KeepsConnections):
         if unknown_since is not None:
             guard = "AND state = %s AND updated_at = %s"
             params += [State.UNKNOWN.value, unknown_since]
+        elif seen is not None:
+            guard = _UNCHANGED
+            params += [seen.state.value, seen.attempts, seen.updated_at]
         with self._connections.use() as conn:
             cur = conn.execute(
                 f"""

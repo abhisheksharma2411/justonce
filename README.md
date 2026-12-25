@@ -348,8 +348,9 @@ class Metrics(justonce.Hooks):
 justonce.configure(store, hooks=Metrics())
 ```
 
-`claim_conflict`, `key_reuse` and `lease_lost` are there too. `lease_lost` belongs to
-[renewal](#effects-that-can-outlast-their-lease). `key_reuse` is never routine: it
+`claim_conflict`, `key_reuse` and `lease_lost` are there too. `lease_lost` means an
+effect [outlived its lease](#when-a-job-ends-after-somebody-took-its-key).
+`key_reuse` is never routine: it
 means two distinct intents derived one key, so one of them is about to be
 treated as a replay of the other and never applied.
 
@@ -845,12 +846,7 @@ limit was reached, the store was unreachable for a whole `ttl_seconds`, or
 somebody took the key after such a gap. Then `Hooks.lease_lost` fires, at that
 moment and from the renewal thread, and another caller may already be running the
 effect too. Alert on it: it is `justonce_lease_lost_total` in Prometheus and an
-error in `LoggingHooks`. When the effect does end:
-
-* If it succeeded, that is recorded, over whatever the key holds by then.
-* If it raised, the key is not released, since the claim may be somebody else's.
-  A retry can take it once the lease has run out. With `retry_on_failure=False`
-  the failure is recorded as usual.
+error in `LoggingHooks`. The next section says what happens when it does end.
 
 A renewal extends a lease only if the claim is still the same one and still in
 progress, in one atomic write, so it can't revive a key that somebody else took.
@@ -870,6 +866,37 @@ With an async driver (a native `AsyncStore`) the renewals share the event loop, 
 an effect that blocks the loop blocks them too. An effect that holds a write lock
 on the store's own SQLite file has the same problem. uWSGI runs no background
 threads unless `enable-threads` is set.
+
+### When a job ends after somebody took its key
+
+With or without renewal, a job whose lease ran out may still be running when the
+next caller has the key. When it ends:
+
+* **It never releases the key.** That would delete the next caller's claim, and
+  a third would run the effect beside them. `Hooks.lease_lost` fires instead.
+* **Its outcome is still recorded, if it says more than the record does.** From
+  least to most: in progress, failed, `UNKNOWN`, succeeded. So a late success ends
+  the next caller's claim and replaces a failure, and a late failure with
+  `retry_on_failure=False` never replaces a success. If late outcomes were
+  dropped, an effect that always outlasts its lease would never be recorded, and
+  every retry would run it again.
+* **Its caller gets what the effect returned or raised**, as always.
+
+A lease that ran out and that nobody took is still the job's, and everything is
+recorded as usual. If the next caller released the key and nobody claimed it
+since, or the claim is for a different payload, nothing is written.
+
+**A store of your own needs `write_outcome` for this** (see `FencedStore`, and run
+the conformance suite). Without it, a job still writes over whatever the key
+holds. The one difference is that it no longer releases the key once its lease has
+run out by its own clock. The same goes for a subclass of a bundled store that
+overrides `complete`, `fail` or `mark_unknown` and not `write_outcome`, so that
+your override keeps being called.
+
+Anything that calls `store.complete` or `store.fail` itself, such as code that uses
+`claim_many`, writes by key alone. To be safe there, pass the claim's record to
+`store.write_outcome`. If the engine has a `namespace`, put the stored key back into
+that record first.
 
 ### Django: the transaction trap
 

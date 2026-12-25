@@ -138,6 +138,24 @@ class MemoryStore:
         with self._lock:
             self._rows.pop(key, None)
 
+    def write_outcome(
+        self,
+        seen: Record,
+        state: State | None,
+        response: Any = None,
+        *,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.FencedStore`."""
+        if state is not None:
+            return self._set_terminal(seen.key, state, response, retention_seconds, seen=seen)
+        with self._lock:
+            row = self._rows.get(seen.key)
+            if row is None or not self._is_unchanged(row, seen):
+                return False
+            del self._rows[seen.key]
+            return True
+
     def complete_unknown(
         self,
         key: str,
@@ -267,6 +285,14 @@ class MemoryStore:
     def _is_unknown_since(row: dict[str, Any], updated_at: float) -> bool:
         return bool(row["state"] == State.UNKNOWN.value and row["updated_at"] == updated_at)
 
+    @staticmethod
+    def _is_unchanged(row: dict[str, Any], seen: Record) -> bool:
+        return bool(
+            row["state"] == seen.state.value
+            and row["attempts"] == seen.attempts
+            and row["updated_at"] == seen.updated_at
+        )
+
     def _set_terminal(
         self,
         key: str,
@@ -274,6 +300,7 @@ class MemoryStore:
         response: Any,
         retention_seconds: float | None,
         unknown_since: float | None = None,
+        seen: Record | None = None,
     ) -> bool:
         # `expires_at` is replaced, never left alone. Until it is, the row still
         # carries the *claim lease's* deadline, and `sweep` reads that field for
@@ -288,6 +315,8 @@ class MemoryStore:
             if row is None:
                 return False
             if unknown_since is not None and not self._is_unknown_since(row, unknown_since):
+                return False
+            if seen is not None and not self._is_unchanged(row, seen):
                 return False
             row.update(
                 state=state.value,

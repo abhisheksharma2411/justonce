@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import math
 import time
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, Callable, TypeVar, cast
 
+from ._outcome import Held, fenced_write, may_replace
 from ._renewal import (
     Renewal,
     Schedule,
@@ -124,7 +126,7 @@ class Idempotent:
             so a slow effect keeps its key and a dead process still loses it
             within one `ttl_seconds`. An effect still running at the limit
             loses its key like any other expired lease; it is not stopped, and
-            `Hooks.lease_lost` reports it. Raises `UnsupportedByStore` for a
+            `Hooks.lease_lost` reports it at once. Raises `UnsupportedByStore` for a
             store that cannot renew. See `RenewableStore`.
     """
 
@@ -229,13 +231,14 @@ class Idempotent:
             emit(self.hooks, "claim_conflict", key)
             return self._resolve_loser(stored, key, request_hash, claim.record)
         claimed = claimed_in_time(claim, asked_at, ttl)
+        held = Held(key, stored, request_hash, claimed, lease_ends=asked_at + ttl)
 
         if self.legacy is not None:
-            prior = self._ask_legacy(stored, key)
+            prior = self._ask_legacy(held)
             if prior is not None:
-                return self._record_prior(stored, key, prior, retention)
+                return self._record_prior(held, prior, retention)
 
-        renewal = self._renew(stored, key, claimed, ttl, asked_at) if renewing else Renewal()
+        renewal = self._renew(held, ttl, asked_at) if renewing else Renewal()
         started = time.monotonic()
         try:
             value = call_with_key(stored, effect)
@@ -245,14 +248,12 @@ class Idempotent:
             # which risk the caller prefers: a possible duplicate on retry, or
             # a possible lost effect. Never guess on their behalf.
             #
-            # Releasing deletes the record, whoever holds it. After a lost lease
-            # that can be another caller, running the effect right now, so the
-            # key is left alone: an expired lease is free to a retry as it is.
+            # A lost lease is free to a retry as it is, so there is nothing to
+            # release, and by now the key can be another caller's.
+            held.reported = renewal.lost
             if not (renewal.lost and retry_on_failure):
-                self.store.fail(
-                    stored,
-                    terminal=not retry_on_failure,
-                    retention_seconds=retention,
+                self._record_outcome(
+                    held, None if retry_on_failure else State.FAILED, retention=retention
                 )
             # After the outcome write, so the metric never claims an outcome the
             # ledger does not have.
@@ -263,17 +264,19 @@ class Idempotent:
             # In here and not above: an interruption while waiting for the
             # renewal thread must not be taken for an effect that failed.
             renewal.stop()
-            self.store.complete(
-                stored,
+            held.reported = renewal.lost
+            self._record_outcome(
+                held,
+                State.SUCCEEDED,
                 self.codec.encode(value) if self.store_response else None,
-                retention_seconds=retention,
+                retention,
             )
         except BaseException:
             # The effect DID happen; we just could not record it. Leave the key
             # unresolved rather than releasing it — releasing would let a retry
             # apply the effect a second time.
-            self.store.mark_unknown(stored)
-            emit(self.hooks, "unknown_recorded", key)
+            if self._record_outcome(held, State.UNKNOWN):
+                emit(self.hooks, "unknown_recorded", key)
             raise
 
         emit(self.hooks, "effect_finished", key, time.monotonic() - started, True)
@@ -713,21 +716,80 @@ class Idempotent:
 
     # -- internals ----------------------------------------------------------
 
-    def _renew(
-        self, stored: str, key: str, claimed: Record | None, ttl: float, asked_at: float
-    ) -> Renewal:
-        """Start renewing the lease of `claimed`. `asked_at` is when it was asked for."""
+    def _record_outcome(
+        self,
+        held: Held,
+        state: State | None,
+        response: Any = None,
+        retention: float | None = None,
+    ) -> bool:
+        """Record how the job holding `held` ended. None releases the key.
+
+        False if that was not written, because the key is somebody else's by now
+        or because this job's own success was there already. An error is raised,
+        and the write is not tried again: the store may have done it.
+        """
+        write = fenced_write(self.store)
+        if write is None:
+            return self._record_by_key(held, state, response, retention)
+
+        try:
+            if held.record is not None and write(
+                held.record, state, response, retention_seconds=retention
+            ):
+                return True
+            current = self.store.lookup(held.stored)
+            if held.unanswered and held.is_mine(current) and current.state is State.SUCCEEDED:
+                # The store did write it, and the answer was lost on the way.
+                return False
+            self._report_lost(held)
+            # Another statement of the same kind, for the record just read. If that
+            # one changed as well, whoever changed it is newer still.
+            return may_replace(current, state, held) and bool(
+                write(current, state, response, retention_seconds=retention)
+            )
+        except BaseException:
+            held.unanswered = True
+            raise
+
+    def _record_by_key(
+        self, held: Held, state: State | None, response: Any, retention: float | None
+    ) -> bool:
+        """`_record_outcome` for a store that is not a `FencedStore`."""
+        if state is State.SUCCEEDED:
+            self.store.complete(held.stored, response, retention_seconds=retention)
+        elif state is State.UNKNOWN:
+            self.store.mark_unknown(held.stored)
+        elif state is None and held.lease_over():
+            # The delete would hit whoever took the key. If nobody did, a retry
+            # can take it as it is.
+            self._report_lost(held)
+            return False
+        else:
+            self.store.fail(held.stored, terminal=state is not None, retention_seconds=retention)
+        return True
+
+    def _report_lost(self, held: Held) -> None:
+        if not held.reported:
+            held.reported = True
+            emit(self.hooks, "lease_lost", held.key)
+
+    def _renew(self, held: Held, ttl: float, asked_at: float) -> Renewal:
+        """Start renewing the lease of `held`. `asked_at` is when it was asked for."""
         schedule = Schedule(ttl, cast("float", self.renew_for_seconds), asked_at)
         store = cast("RenewableStore", self.store)
         try:
-            return ThreadRenewal(store.renew, claimed, schedule, self.hooks, key)
+            renewal = ThreadRenewal(store.renew, held.record, schedule, self.hooks, held.key)
         except BaseException:
             # No thread to be had. Nothing has run yet, so give the key back
             # rather than run without the renewals that were asked for.
-            self.store.fail(stored, terminal=False)
+            self._record_outcome(held, None)
             raise
+        # From here on the renewal knows, and `Renewal.lost` tells.
+        held.lease_ends = math.inf
+        return renewal
 
-    def _ask_legacy(self, stored: str, key: str) -> Prior | None:
+    def _ask_legacy(self, held: Held) -> Prior | None:
         """Ask the old system about a key this caller has just claimed.
 
         Anything but a clear answer releases the claim and propagates. Nothing
@@ -737,7 +799,7 @@ class Idempotent:
         """
         legacy = cast("LegacyLookup", self.legacy)
         try:
-            answer = legacy(key)
+            answer = legacy(held.key)
             if inspect.isawaitable(answer):
                 if inspect.iscoroutine(answer):
                     answer.close()
@@ -747,10 +809,10 @@ class Idempotent:
                 )
             return as_prior(answer)
         except BaseException:
-            self.store.fail(stored, terminal=False)
+            self._record_outcome(held, None)
             raise
 
-    def _record_prior(self, stored: str, key: str, prior: Prior, retention: float) -> Result:
+    def _record_prior(self, held: Held, prior: Prior, retention: float) -> Result:
         """Record what the old system already did, without running the effect.
 
         Under the caller's own claim, so the request hash on the record is this
@@ -759,23 +821,24 @@ class Idempotent:
         """
         body = prior.response if prior.has_response else None
         try:
-            self.store.complete(
-                stored,
+            self._record_outcome(
+                held,
+                State.SUCCEEDED,
                 self.codec.encode(body) if self.store_response and prior.has_response else None,
-                retention_seconds=retention,
+                retention,
             )
         except BaseException:
             # Nothing ran here either. Left IN_PROGRESS, the key would refuse
             # every retry until the lease expired; released, the retry asks the
             # old system again and gets the same answer.
             with contextlib.suppress(Exception):
-                self.store.fail(stored, terminal=False)
+                self._record_outcome(held, None)
             raise
-        emit(self.hooks, "legacy_duplicate_suppressed", key)
+        emit(self.hooks, "legacy_duplicate_suppressed", held.key)
         return Result(
             value=body,
             executed=False,
-            record=self._strip(self.store.lookup(stored)),
+            record=self._strip(self.store.lookup(held.stored)),
             response_available=prior.has_response,
         )
 

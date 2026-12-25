@@ -526,6 +526,39 @@ class SQLAlchemyStore:
             params,
         )
 
+    def write_outcome(
+        self,
+        seen: Record,
+        state: State | None,
+        response: Any = None,
+        *,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.FencedStore`."""
+        unchanged = (
+            "WHERE {key} = :key AND state = :seen_state "
+            "AND attempts = :seen_attempts AND updated_at = :seen_at"
+        )
+        params: dict[str, Any] = {
+            "key": seen.key,
+            "seen_state": seen.state.value,
+            "seen_attempts": seen.attempts,
+            "seen_at": seen.updated_at,
+        }
+        if state is None:
+            statement = f"DELETE FROM justonce_keys {unchanged}"
+        else:
+            expiry = "NULL" if retention_seconds is None else "{now} + :retention"
+            statement = (
+                "UPDATE justonce_keys SET state = :state, response = :response, "
+                f"updated_at = {{now}}, expires_at = {expiry} {unchanged}"
+            )
+            params["state"] = state.value
+            params["response"] = json.dumps(response) if response is not None else None
+            if retention_seconds is not None:
+                params["retention"] = float(retention_seconds)
+        return self._execute(self._sql(statement), params).rowcount == 1
+
     def complete_unknown(
         self,
         key: str,

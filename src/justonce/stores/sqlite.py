@@ -58,6 +58,10 @@ CREATE INDEX IF NOT EXISTS justonce_keys_state_updated
 """
 
 
+#: Holds while a record is the one that was read. See `FencedStore`.
+_UNCHANGED = "AND state = ? AND attempts = ? AND updated_at = ?"
+
+
 class SqliteStore:
     """SQLite-backed store. Pass ``":memory:"`` for an ephemeral store."""
 
@@ -238,6 +242,24 @@ class SqliteStore:
         with self._lock:
             self._conn.execute("DELETE FROM justonce_keys WHERE key = ?", (key,))
 
+    def write_outcome(
+        self,
+        seen: Record,
+        state: State | None,
+        response: Any = None,
+        *,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.FencedStore`."""
+        if state is None:
+            with self._lock:
+                cur = self._conn.execute(
+                    f"DELETE FROM justonce_keys WHERE key = ? {_UNCHANGED}",
+                    (seen.key, seen.state.value, seen.attempts, seen.updated_at),
+                )
+            return cur.rowcount == 1
+        return self._set_terminal(seen.key, state, response, retention_seconds, seen=seen)
+
     def complete_unknown(
         self,
         key: str,
@@ -399,6 +421,7 @@ class SqliteStore:
         response: Any,
         retention_seconds: float | None = None,
         unknown_since: float | None = None,
+        seen: Record | None = None,
     ) -> bool:
         # `expires_at` is replaced, never left alone. Until it is, the row still
         # carries the *claim lease's* deadline, and `sweep` reads that column
@@ -414,6 +437,9 @@ class SqliteStore:
         if unknown_since is not None:
             guard = "AND state = ? AND updated_at = ?"
             params += [State.UNKNOWN.value, unknown_since]
+        elif seen is not None:
+            guard = _UNCHANGED
+            params += [seen.state.value, seen.attempts, seen.updated_at]
         with self._lock:
             cur = self._conn.execute(
                 f"""

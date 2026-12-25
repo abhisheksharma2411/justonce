@@ -106,7 +106,7 @@ class PrometheusHooks(Hooks):
         )
         self._lease_lost = counter(
             "lease_lost",
-            "Effects still running when they stopped holding their key (renew_for_seconds).",
+            "Effects still running when they stopped holding their key.",
         )
         extra: dict[str, Any] = {} if buckets is None else {"buckets": tuple(buckets)}
         self.effect_duration = client.Histogram(

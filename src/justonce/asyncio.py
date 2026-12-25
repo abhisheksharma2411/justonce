@@ -23,11 +23,13 @@ import asyncio
 import contextlib
 import functools
 import inspect
+import math
 import time
 from collections.abc import Awaitable
 from dataclasses import replace
 from typing import Any, Callable, Protocol, TypeVar, cast, runtime_checkable
 
+from ._outcome import Held, fenced_write, may_replace
 from ._renewal import (
     AsyncRenewal,
     AsyncThreadRenewal,
@@ -53,7 +55,7 @@ from .machine import (
 )
 from .migration import LegacyLookup, Prior, as_prior
 from .namespacing import belongs, check_namespace, scoped, unscoped
-from .stores.base import Claim, Record, Store
+from .stores.base import Claim, Record, State, Store
 
 T = TypeVar("T")
 
@@ -230,15 +232,14 @@ class AsyncIdempotent:
             emit(self.hooks, "claim_conflict", key)
             return await self._resolve_loser(stored, key, request_hash, claim.record)
         claimed = claimed_in_time(claim, asked_at, ttl)
+        held = Held(key, stored, request_hash, claimed, lease_ends=asked_at + ttl)
 
         if self.legacy is not None:
-            prior = await self._ask_legacy(stored, key)
+            prior = await self._ask_legacy(held)
             if prior is not None:
-                return await self._record_prior(stored, key, prior, retention)
+                return await self._record_prior(held, prior, retention)
 
-        renewal = (
-            await self._renew(stored, key, claimed, ttl, asked_at) if renewing else AsyncRenewal()
-        )
+        renewal = await self._renew(held, ttl, asked_at) if renewing else AsyncRenewal()
         started = time.monotonic()
         try:
             value = await await_with_key(stored, effect)
@@ -248,27 +249,28 @@ class AsyncIdempotent:
             # already applied, so the caller's retry_on_failure choice governs
             # here exactly as it does for any other failure. A lost lease keeps
             # the key from being released, as in the sync engine.
+            held.reported = renewal.lost
             if not (renewal.lost and retry_on_failure):
-                await self.store.fail(
-                    stored,
-                    terminal=not retry_on_failure,
-                    retention_seconds=retention,
+                await self._record_outcome(
+                    held, None if retry_on_failure else State.FAILED, retention=retention
                 )
             emit(self.hooks, "effect_finished", key, time.monotonic() - started, False)
             raise
 
         try:
             await renewal.stop()
-            await self.store.complete(
-                stored,
+            held.reported = renewal.lost
+            await self._record_outcome(
+                held,
+                State.SUCCEEDED,
                 self.codec.encode(value) if self.store_response else None,
-                retention_seconds=retention,
+                retention,
             )
         except BaseException:
             # The effect DID happen and we could not record it. Leave the key
             # unresolved — releasing it would let a retry apply the effect twice.
-            await self.store.mark_unknown(stored)
-            emit(self.hooks, "unknown_recorded", key)
+            if await self._record_outcome(held, State.UNKNOWN):
+                emit(self.hooks, "unknown_recorded", key)
             raise
 
         emit(self.hooks, "effect_finished", key, time.monotonic() - started, True)
@@ -302,55 +304,112 @@ class AsyncIdempotent:
 
     # -- internals ----------------------------------------------------------
 
-    async def _renew(
-        self, stored: str, key: str, claimed: Record | None, ttl: float, asked_at: float
-    ) -> AsyncRenewal:
+    async def _record_outcome(
+        self,
+        held: Held,
+        state: State | None,
+        response: Any = None,
+        retention: float | None = None,
+    ) -> bool:
+        """See `Idempotent._record_outcome`."""
+        write = self._fenced_write()
+        if write is None:
+            return await self._record_by_key(held, state, response, retention)
+
+        try:
+            if held.record is not None and await write(
+                held.record, state, response, retention_seconds=retention
+            ):
+                return True
+            current = await self.store.lookup(held.stored)
+            if held.unanswered and held.is_mine(current) and current.state is State.SUCCEEDED:
+                return False
+            self._report_lost(held)
+            return may_replace(current, state, held) and bool(
+                await write(current, state, response, retention_seconds=retention)
+            )
+        except BaseException:
+            held.unanswered = True
+            raise
+
+    def _fenced_write(self) -> Any:
+        write = fenced_write(_unwrapped(self.store))
+        if write is None or not isinstance(self.store, ThreadedStore):
+            return write
+        return functools.partial(asyncio.to_thread, write)
+
+    async def _record_by_key(
+        self, held: Held, state: State | None, response: Any, retention: float | None
+    ) -> bool:
+        """See `Idempotent._record_by_key`."""
+        if state is State.SUCCEEDED:
+            await self.store.complete(held.stored, response, retention_seconds=retention)
+        elif state is State.UNKNOWN:
+            await self.store.mark_unknown(held.stored)
+        elif state is None and held.lease_over():
+            self._report_lost(held)
+            return False
+        else:
+            await self.store.fail(
+                held.stored, terminal=state is not None, retention_seconds=retention
+            )
+        return True
+
+    def _report_lost(self, held: Held) -> None:
+        if not held.reported:
+            held.reported = True
+            emit(self.hooks, "lease_lost", held.key)
+
+    async def _renew(self, held: Held, ttl: float, asked_at: float) -> AsyncRenewal:
         """See `Idempotent._renew`."""
         schedule = Schedule(ttl, cast("float", self.renew_for_seconds), asked_at)
         store = _unwrapped(self.store)
         renew = store.renew
+        renewal: AsyncRenewal
         if store is self.store:
-            return TaskRenewal(renew, claimed, schedule, self.hooks, key)
-        try:
-            return AsyncThreadRenewal(
-                ThreadRenewal(renew, claimed, schedule, self.hooks, key)
-            )
-        except BaseException:
-            await self.store.fail(stored, terminal=False)
-            raise
+            renewal = TaskRenewal(renew, held.record, schedule, self.hooks, held.key)
+        else:
+            try:
+                renewal = AsyncThreadRenewal(
+                    ThreadRenewal(renew, held.record, schedule, self.hooks, held.key)
+                )
+            except BaseException:
+                await self._record_outcome(held, None)
+                raise
+        held.lease_ends = math.inf
+        return renewal
 
-    async def _ask_legacy(self, stored: str, key: str) -> Prior | None:
+    async def _ask_legacy(self, held: Held) -> Prior | None:
         """See `Idempotent._ask_legacy`. Awaits the answer when it is awaitable."""
         legacy = cast("LegacyLookup", self.legacy)
         try:
-            answer = legacy(key)
+            answer = legacy(held.key)
             if inspect.isawaitable(answer):
                 answer = await answer
             return as_prior(answer)
         except BaseException:
-            await self.store.fail(stored, terminal=False)
+            await self._record_outcome(held, None)
             raise
 
-    async def _record_prior(
-        self, stored: str, key: str, prior: Prior, retention: float
-    ) -> Result:
+    async def _record_prior(self, held: Held, prior: Prior, retention: float) -> Result:
         """See `Idempotent._record_prior`."""
         body = prior.response if prior.has_response else None
         try:
-            await self.store.complete(
-                stored,
+            await self._record_outcome(
+                held,
+                State.SUCCEEDED,
                 self.codec.encode(body) if self.store_response and prior.has_response else None,
-                retention_seconds=retention,
+                retention,
             )
         except BaseException:
             with contextlib.suppress(Exception):
-                await self.store.fail(stored, terminal=False)
+                await self._record_outcome(held, None)
             raise
-        emit(self.hooks, "legacy_duplicate_suppressed", key)
+        emit(self.hooks, "legacy_duplicate_suppressed", held.key)
         return Result(
             value=body,
             executed=False,
-            record=self._strip(await self.store.lookup(stored)),
+            record=self._strip(await self.store.lookup(held.stored)),
             response_available=prior.has_response,
         )
 

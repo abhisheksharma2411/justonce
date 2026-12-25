@@ -245,6 +245,29 @@ class MongoStore:
             return
         self._write("release", key, lambda: self._collection.delete_one({"_id": key}))
 
+    def write_outcome(
+        self,
+        seen: Record,
+        state: State | None,
+        response: Any = None,
+        *,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """See `justonce.stores.base.FencedStore`."""
+        unchanged = {
+            "_id": seen.key,
+            "state": seen.state.value,
+            "attempts": seen.attempts,
+            "updated_at": seen.updated_at,
+        }
+        if state is None:
+            deleted = self._write(
+                "release", seen.key, lambda: self._collection.delete_one(unchanged)
+            )
+            return bool(deleted.deleted_count == 1)
+        written = self._terminal(seen.key, state, response, retention_seconds, unchanged)
+        return bool(written.matched_count == 1)
+
     def complete_unknown(
         self,
         key: str,

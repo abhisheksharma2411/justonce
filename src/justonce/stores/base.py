@@ -309,6 +309,47 @@ class RenewableStore(Protocol):
 
 
 @runtime_checkable
+class FencedStore(Protocol):
+    """A store that can write an outcome only over the record the writer means.
+
+    `complete`, `fail` and `mark_unknown` find the record by its key alone. A job
+    whose lease ran out can still be running when somebody else has the key, and
+    its `fail` then deletes their live claim.
+
+    With this method the engines never do that. Deliberately **not** part of
+    `Store`, for the reason `BatchClaimStore` gives. Every bundled store has it.
+    For one without it the engines go on calling `complete`, `fail` and
+    `mark_unknown`, and so they do for a subclass that overrides any of those
+    three and not this. A native `AsyncStore` opts in with
+    ``async def write_outcome``. `claim` must then return the winner's record,
+    with its `attempts` and `updated_at`.
+    """
+
+    def write_outcome(
+        self,
+        seen: Record,
+        state: State | None,
+        response: Any = None,
+        *,
+        retention_seconds: float | None = None,
+    ) -> bool:
+        """Replace `seen` by an outcome, if it is still the record. Whether it was.
+
+        One atomic statement that matches the key and the `state`, `attempts` and
+        `updated_at` of `seen`. It does **not** look at the lease: a claim that ran
+        out and that nobody took is still its holder's.
+
+        `state` is what to record, as `complete`, a terminal `fail` and
+        `mark_unknown` would, or None to delete the record and release the key.
+        It is never ``IN_PROGRESS`` and never the state `seen` is in already.
+        `retention_seconds` means what it means in `complete`.
+
+        False when nothing matched, and then nothing was written.
+        """
+        ...
+
+
+@runtime_checkable
 class Store(Protocol):
     """Persistence contract for claims and their outcomes.
 

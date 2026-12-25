@@ -26,6 +26,7 @@ from typing import Any, cast
 from .core import Idempotent
 from .errors import KeyTooLongError
 from .stores.base import (
+    FencedStore,
     QueryableStore,
     Record,
     RenewableStore,
@@ -647,6 +648,154 @@ class StoreConformanceTests:
                 renewed = pool.submit(renewable.renew, claimed, 3600)
                 taken = pool.submit(store.claim, key, "h", 3600)
                 assert renewed.result() is not taken.result().won
+
+    # -- writing an outcome over one record only, for stores that opt in ------
+
+    _OUTCOMES = (State.SUCCEEDED, State.FAILED, State.UNKNOWN, None)
+
+    def _fenced(self, store: Store) -> FencedStore:
+        """Skip on a store without `FencedStore`, which is optional."""
+        if not isinstance(store, FencedStore):
+            try:
+                import pytest
+            except ImportError:  # pragma: no cover - only without pytest
+                return cast(FencedStore, store)
+            pytest.skip(f"{type(store).__name__} does not implement FencedStore")
+        return store
+
+    def test_a_fenced_outcome_is_the_one_the_older_methods_write(self) -> None:
+        store = self.make_store()
+        fenced = self._fenced(store)
+
+        def shape(key: str) -> Any:
+            record = store.lookup(key)
+            if record is None:
+                return None
+            unresolved = key in [r.key for r in store.unresolved()]
+            expiry = record.expires_at
+            left = None if expiry is None else round((expiry - store.now()) / 600)
+            return record.state, record.response, record.attempts, left, unresolved
+
+        for i, (state, response, retention) in enumerate(
+            [
+                (State.SUCCEEDED, {"id": "ch_1"}, 6000),
+                (State.SUCCEEDED, "text", None),
+                (State.SUCCEEDED, None, 6000),
+                (State.FAILED, None, 6000),
+                (State.FAILED, None, None),
+                (State.UNKNOWN, None, None),
+                (None, None, None),
+            ]
+        ):
+            old, new = f"old{i}", f"new{i}"
+            store.claim(old, "h", TTL)
+            claimed = _found(store.claim(new, "h", TTL).record)
+            if state is State.SUCCEEDED:
+                store.complete(old, response, retention_seconds=retention)
+            elif state is State.UNKNOWN:
+                store.mark_unknown(old)
+            else:
+                store.fail(old, terminal=state is not None, retention_seconds=retention)
+            assert fenced.write_outcome(claimed, state, response, retention_seconds=retention)
+            assert shape(new) == shape(old), f"{state} differs"
+
+    def test_a_fenced_outcome_respects_retention_in_sweep(self) -> None:
+        store = self.make_store()
+        fenced = self._fenced(store)
+        for key, state, retention in (
+            ("over", State.SUCCEEDED, -1),
+            ("burned", State.FAILED, -1),
+            ("kept", State.SUCCEEDED, 3600),
+            ("for ever", State.SUCCEEDED, None),
+            ("unknown", State.UNKNOWN, None),
+        ):
+            claimed = _found(store.claim(key, "h", ttl_seconds=-1).record)
+            assert fenced.write_outcome(claimed, state, retention_seconds=retention)
+        assert store.sweep() == 2
+        assert store.lookup("over") is None and store.lookup("burned") is None
+
+    def test_a_lease_that_ran_out_untaken_is_still_its_holders(self) -> None:
+        store = self.make_store()
+        fenced = self._fenced(store)
+        for i, state in enumerate(self._OUTCOMES):
+            claimed = _found(store.claim(f"k{i}", "h", ttl_seconds=-1).record)
+            assert fenced.write_outcome(claimed, state), f"{state} was refused"
+
+    def test_a_fenced_outcome_never_touches_a_claim_somebody_else_took(self) -> None:
+        store = self.make_store()
+        fenced = self._fenced(store)
+        first = _found(store.claim("k", "h", ttl_seconds=-1).record)
+        second = _found(store.claim("k", "h", TTL).record)
+        for state in self._OUTCOMES:
+            assert not fenced.write_outcome(first, state, "late")
+            assert store.lookup("k") == second, f"{state} changed the next holder's claim"
+        assert fenced.write_outcome(second, State.SUCCEEDED, "real")
+
+    def test_a_fenced_outcome_never_touches_a_later_claim_of_a_released_key(self) -> None:
+        """Released and claimed again, `attempts` is back at 1."""
+        store = self.make_store()
+        fenced = self._fenced(store)
+        first = _found(store.claim("k", "h", TTL).record)
+        store.fail("k", terminal=False)
+        for state in self._OUTCOMES:
+            assert not fenced.write_outcome(first, state)
+            assert store.lookup("k") is None, f"{state} created a record"
+        time.sleep(0.01)
+        second = _found(store.claim("k", "h", TTL).record)
+        for state in self._OUTCOMES:
+            assert not fenced.write_outcome(first, state)
+            assert store.lookup("k") == second
+
+    def test_a_fenced_outcome_checks_every_part_of_what_was_seen(self) -> None:
+        store = self.make_store()
+        fenced = self._fenced(store)
+        claimed = _found(store.claim("k", "h", TTL).record)
+        assert claimed.updated_at is not None
+        for other in (
+            replace(claimed, state=State.UNKNOWN),
+            replace(claimed, attempts=2),
+            replace(claimed, updated_at=claimed.updated_at - 5),
+        ):
+            for state in (State.SUCCEEDED, State.FAILED, None):
+                assert not fenced.write_outcome(other, state)
+        assert store.lookup("k") == claimed
+
+    def test_a_fenced_outcome_can_replace_a_finished_record_that_was_seen(self) -> None:
+        """How "it succeeded after all" is recorded over a failure."""
+        store = self.make_store()
+        fenced = self._fenced(store)
+        claimed = _found(store.claim("k", "h", TTL).record)
+        assert fenced.write_outcome(claimed, State.FAILED)
+        failed = _found(store.lookup("k"))
+        assert not fenced.write_outcome(claimed, State.SUCCEEDED), "the claim is over"
+        assert fenced.write_outcome(failed, State.UNKNOWN)
+        unknown = _found(store.lookup("k"))
+        assert fenced.write_outcome(unknown, State.SUCCEEDED, "yes", retention_seconds=TTL)
+        assert _found(store.lookup("k")).response == "yes"
+        assert store.unresolved() == []
+
+    def test_only_one_of_many_fenced_outcomes_is_written(self) -> None:
+        store = self.make_store()
+        fenced = self._fenced(store)
+        claimed = _found(store.claim("k", "h", TTL).record)
+        states = [State.SUCCEEDED, State.FAILED, State.UNKNOWN, None] * 4
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            written = list(pool.map(lambda state: fenced.write_outcome(claimed, state), states))
+        assert written.count(True) == 1, f"{written.count(True)} outcomes for one claim"
+
+    def test_a_late_release_and_a_takeover_cannot_both_win(self) -> None:
+        """Whatever the order, the claim that was won is there afterwards."""
+        store = self.make_store()
+        fenced = self._fenced(store)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for i in range(20):
+                key = f"k{i}"
+                claimed = _found(store.claim(key, "h", ttl_seconds=-1).record)
+                released = pool.submit(fenced.write_outcome, claimed, None)
+                taken = pool.submit(store.claim, key, "h", 3600)
+                released.result()
+                if taken.result().won:
+                    assert store.lookup(key) is not None, "a live claim was deleted"
 
     # -- ledger query, for stores that opt in (#27) --------------------------
 
