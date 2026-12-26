@@ -8,8 +8,8 @@ authors:
     email: abhicse24@gmail.com
     orcid: "https://orcid.org/0009-0007-1103-2103"
     affiliation: "IEEE Senior Member"
-version: 0.2.0
-date-released: 2026-08-21
+version: 0.3.0
+date-released: 2026-12-26
 license: MIT
 doi: 10.5281/zenodo.22037136
 repository-code: "https://github.com/abhisheksharma2411/justonce"
