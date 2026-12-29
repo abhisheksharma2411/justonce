@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Kafka consumers** (`justonce.integrations.kafka`), for confluent-kafka,
+  kafka-python and aiokafka. `idempotent_consumer` runs a message handler once per
+  business id, or once per record and consumer group. `process` is the loop
+  around it: it commits a partition only up to its first message that is not
+  done, so a failed message is delivered again and not lost to a later commit.
+  `skip` gives up on one message.
+
+## [0.3.1] — 2026-12-28
+
+**Upgrade if you use `AsyncIdempotent.run`, or `store_response=False` with async
+code.** The first could run an effect more than once, the second could record one
+that never ran. Nothing to do for the upgrade: the tables are the same. One thing can
+behave differently, see Changed.
+
 **Check your data if you used one of these.** justonce can't find the affected
 effects for you: the first kind looks like any other success, and the second left no
 record.
@@ -19,7 +35,7 @@ record.
   failure, so SQS deleted the message. Look for keys that succeeded and have nothing
   at the provider. If your code awaited what the call returned, the effect did run,
   but after it was recorded.
-- **In every release so far: `AsyncIdempotent.run` with an effect that is not
+- **In 0.3.0 and every release before it: `AsyncIdempotent.run` with an effect that is not
   async**, for example `engine.run(key, lambda: charge(order))`. **The effect may have
   run more than once.** Every call ran it, raised a `TypeError` and released the key.
   Look for duplicates at the provider wherever you saw `can't be used in 'await'
@@ -27,15 +43,6 @@ record.
 
 With the default `store_response=True`, an async effect in the sync engine left the
 key `UNKNOWN` instead, although it had not run. `justonce unresolved` lists those.
-
-### Added
-
-- **Kafka consumers** (`justonce.integrations.kafka`), for confluent-kafka,
-  kafka-python and aiokafka. `idempotent_consumer` runs a message handler once per
-  business id, or once per record and consumer group. `process` is the loop
-  around it: it commits a partition only up to its first message that is not
-  done, so a failed message is delivered again and not lost to a later commit.
-  `skip` gives up on one message.
 
 ### Fixed
 
@@ -56,7 +63,7 @@ key `UNKNOWN` instead, although it had not run. `justonce unresolved` lists thos
 - **A function with a `yield` is refused as an effect when nothing would iterate it**:
   with the default codec, where it always ended as `UNKNOWN`, and with
   `store_response=False`, where it was recorded as succeeded before its body ran. With
-  `store_response=False`, code that iterated `result.value` itself worked until now;
+  `store_response=False`, code that iterated `result.value` itself worked in 0.3.0;
   return the generator from a normal function to keep that. A codec that turns the
   generator into a list still works.
 
@@ -859,7 +866,8 @@ conformance suite.
 [#66]: https://github.com/abhisheksharma2411/justonce/pull/66
 [#67]: https://github.com/abhisheksharma2411/justonce/pull/67
 [#68]: https://github.com/abhisheksharma2411/justonce/pull/68
-[Unreleased]: https://github.com/abhisheksharma2411/justonce/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/abhisheksharma2411/justonce/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/abhisheksharma2411/justonce/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/abhisheksharma2411/justonce/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/abhisheksharma2411/justonce/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/abhisheksharma2411/justonce/releases/tag/v0.1.0
