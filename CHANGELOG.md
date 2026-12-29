@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Kafka consumers** (`justonce.integrations.kafka`), for confluent-kafka,
+  kafka-python and aiokafka. `idempotent_consumer` runs a message handler once per
+  business id, or once per record and consumer group. `process` is the loop
+  around it: it commits a partition only up to its first message that is not
+  done, so a failed message is delivered again and not lost to a later commit.
+  `skip` gives up on one message.
+
 ## [0.3.1] — 2026-12-28
 
 **Upgrade if you use `AsyncIdempotent.run`, or `store_response=False` with async

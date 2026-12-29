@@ -32,7 +32,7 @@ from typing import Any, Callable
 
 from .codecs import ResponseCodec
 
-__all__ = ["check_finished", "is_async", "name_of", "refuse_async", "refuse_effect"]
+__all__ = ["check_finished", "is_async", "name_of", "refuse_async", "refuse_effect", "runs_nothing"]
 
 
 def _calls(func: Any, kind: Callable[[Any], bool]) -> bool:
@@ -54,6 +54,15 @@ def name_of(func: Any) -> str:
 def is_async(func: Any) -> bool:
     """Whether calling `func` gives a coroutine, as far as can be seen without calling it."""
     return _calls(func, inspect.iscoroutinefunction)
+
+
+def runs_nothing(func: Any) -> bool:
+    """Whether calling `func` runs none of its body: an ``async def``, or a ``yield``."""
+    return (
+        is_async(func)
+        or _calls(func, inspect.isasyncgenfunction)
+        or _calls(func, inspect.isgeneratorfunction)
+    )
 
 
 def refuse_async(func: Any, name: str, instead: str) -> None:
