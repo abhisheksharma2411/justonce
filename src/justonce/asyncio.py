@@ -39,6 +39,7 @@ from ._renewal import (
     check_renew_for,
     claimed_in_time,
 )
+from ._unfinished import check_finished, is_async, name_of, refuse_effect
 from .codecs import ResponseCodec
 from .context import await_with_key
 from .core import DEFAULT_RETENTION_SECONDS, DEFAULT_TTL_SECONDS
@@ -202,7 +203,18 @@ class AsyncIdempotent:
         ttl_seconds: float | None = None,
         retention_seconds: float | None = None,
     ) -> Result:
-        """Run `effect` at most once for `key`. See `Idempotent.run`."""
+        """Run `effect` at most once for `key`. See `Idempotent.run`.
+
+        An effect that turns out to be sync is recorded like any other: when its
+        result is there, it has already happened. It blocks the event loop while
+        it runs, so an ``async def`` is what this is for.
+
+        Raises:
+            TypeError: `effect` has a ``yield`` and nothing would iterate it.
+                Nothing is recorded. Or its result still has to be awaited a
+                second time, and the key is left ``UNKNOWN``.
+        """
+        refuse_effect(effect, "AsyncIdempotent.run", self.codec, self.store_response)
         ttl = self.ttl_seconds if ttl_seconds is None else ttl_seconds
         retention = (
             self.retention_seconds if retention_seconds is None else retention_seconds
@@ -222,7 +234,7 @@ class AsyncIdempotent:
                 raise
             emit(self.hooks, "ran_unguarded", key)
             return Result(
-                value=await await_with_key(stored, effect),
+                value=check_finished(await await_with_key(stored, effect), recorded=False),
                 executed=True,
                 record=None,
                 guarded=False,
@@ -260,6 +272,7 @@ class AsyncIdempotent:
         try:
             await renewal.stop()
             held.reported = renewal.lost
+            check_finished(value)
             await self._record_outcome(
                 held,
                 State.SUCCEEDED,
@@ -516,10 +529,10 @@ def async_idempotent(
     """
 
     def decorate(func: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
-        if not asyncio.iscoroutinefunction(func):
+        if not (is_async(func) or asyncio.iscoroutinefunction(func)):
             raise TypeError(
-                f"@async_idempotent expects an async def function; {func.__name__} is "
-                "synchronous — use @idempotent instead"
+                "@async_idempotent expects an async def function; "
+                f"{name_of(func)} is synchronous — use @idempotent instead"
             )
 
         @functools.wraps(func)
@@ -531,7 +544,7 @@ def async_idempotent(
             body = payload(*args, **kwargs) if payload else _default_payload(args, kwargs)
             result = await eng.run(
                 derived,
-                lambda: func(*args, **kwargs),
+                functools.partial(func, *args, **kwargs),
                 payload=body,
                 retry_on_failure=retry_on_failure,
                 ttl_seconds=ttl_seconds,

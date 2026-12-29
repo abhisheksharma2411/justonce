@@ -134,6 +134,22 @@ class TestReplay:
         assert replay.content == pdf
         assert replay["Content-Type"] == "application/pdf"
 
+    def test_a_view_that_forgot_an_await_is_not_run_again(self, engine: Idempotent) -> None:
+        """It may have charged before it returned the coroutine, so the key is not released."""
+        ran: list[int] = []
+
+        async def write_audit() -> None: ...
+
+        @idempotent_view(engine=engine)
+        def charge(request: Any) -> Any:
+            ran.append(1)
+            return write_audit()
+
+        with pytest.raises(TypeError, match="returned a coroutine"):
+            charge(_post())
+        assert charge(_post()).status_code == 409
+        assert ran == [1]
+
     def test_the_engine_is_the_configured_one_by_default(self) -> None:
         store = MemoryStore()
         justonce.configure(store)

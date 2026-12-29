@@ -40,9 +40,10 @@ absolutely, so this is the real package, not itself.
 from __future__ import annotations
 
 import functools
-import inspect
 from typing import Any, Callable, cast
 
+from .._unfinished import is_async as calls_async
+from .._unfinished import name_of
 from ..asyncio import AsyncIdempotent, get_default_async
 from ..core import Idempotent
 from ..keys import operation_key
@@ -166,10 +167,10 @@ def idempotent_job(
     """
 
     def decorate(target: Callable[..., Any]) -> Callable[..., Any]:
-        is_async = inspect.iscoroutinefunction(target)
+        is_async = calls_async(target)
         if engine is not None and isinstance(engine, AsyncIdempotent) != is_async:
             raise TypeError(
-                f"{target.__name__} is {'async' if is_async else 'sync'} but engine= is "
+                f"{name_of(target)} is {'async' if is_async else 'sync'} but engine= is "
                 f"{type(engine).__name__}; use "
                 f"{'AsyncIdempotent' if is_async else 'Idempotent'}"
             )
@@ -189,7 +190,7 @@ def idempotent_job(
                 )
                 result = await active.run(
                     effect_key,
-                    lambda: target(*args, **kwargs),
+                    functools.partial(target, *args, **kwargs),
                     payload=fingerprint,
                     retry_on_failure=True,
                     ttl_seconds=lease,
@@ -208,7 +209,7 @@ def idempotent_job(
             # job id a job-keyed call is holding, can claim it again.
             result = active.run(
                 effect_key,
-                lambda: target(*args, **kwargs),
+                functools.partial(target, *args, **kwargs),
                 payload=fingerprint,
                 retry_on_failure=True,
                 ttl_seconds=lease,
