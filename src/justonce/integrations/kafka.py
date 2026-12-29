@@ -60,6 +60,36 @@ __all__ = [
 Messages = Union[Iterable[Any], Mapping[Any, Iterable[Any]]]
 
 
+def _calls(func: Any, *kinds: Callable[[Any], bool]) -> bool:
+    """Whether calling `func` calls a function of one of these kinds."""
+    while isinstance(func, functools.partial):
+        func = func.func
+    # An object's own __call__ is what runs, and inspect does not look there.
+    return any(kind(func) or kind(type(func).__call__) for kind in kinds)
+
+
+def _refuse_unrun(returned: Any) -> None:
+    """Raise if a sync handler gave back something that still has to be run.
+
+    Calling an async function, or one with a ``yield`` in it, runs none of its
+    body and raises nothing. Taken for a result, that is an effect recorded as
+    done, or an offset committed, for a message that nobody handled.
+    """
+    if not (
+        inspect.isawaitable(returned)
+        or inspect.isgenerator(returned)
+        or inspect.isasyncgen(returned)
+    ):
+        return
+    if inspect.iscoroutine(returned):
+        returned.close()  # it never will be awaited, and Python would warn about that
+    raise TypeError(
+        f"the handler returned a {type(returned).__name__}, so its body never ran and "
+        "the message is not done. Make the handler an async def and use process_async, "
+        "or return only after the work is finished."
+    )
+
+
 def _field(message: Any, name: str) -> Any:
     # confluent-kafka has methods where kafka-python and aiokafka have attributes.
     value = getattr(message, name)
@@ -171,10 +201,11 @@ def idempotent_consumer(
         )
 
     def decorate(target: Callable[..., Any]) -> Callable[..., Any]:
-        is_async = inspect.iscoroutinefunction(target)
+        is_async = _calls(target, inspect.iscoroutinefunction)
         if engine is not None and isinstance(engine, AsyncIdempotent) != is_async:
             raise TypeError(
-                f"{target.__name__} is {'async' if is_async else 'sync'} but engine= is "
+                f"{getattr(target, '__name__', target)!s} is "
+                f"{'async' if is_async else 'sync'} but engine= is "
                 f"{type(engine).__name__}; use "
                 f"{'AsyncIdempotent' if is_async else 'Idempotent'}"
             )
@@ -209,9 +240,16 @@ def idempotent_consumer(
         def wrapper(message: Any) -> Any:
             effect_key, fingerprint = plan(message)
             active = cast(Idempotent, engine) if engine is not None else _default_engine()
+
+            def effect() -> Any:
+                value = target(message)
+                # In here, so that the key is released and not marked as done.
+                _refuse_unrun(value)
+                return value
+
             result = active.run(
                 effect_key,
-                lambda: target(message),
+                effect,
                 payload=fingerprint,
                 retry_on_failure=True,
                 ttl_seconds=ttl_seconds,
@@ -293,6 +331,20 @@ def _is_confluent(message: Any) -> bool:
     return callable(getattr(message, "offset", None))
 
 
+def _check_consumer(consumer: Any, *, is_async: bool, name: str) -> None:
+    if _calls(consumer.commit, inspect.iscoroutinefunction) != is_async:
+        other = name[: -len("_async")] if is_async else f"{name}_async"
+        raise TypeError(
+            f"{name} needs {'an async' if is_async else 'a sync'} consumer, and this one "
+            f"is not, so its offsets would not be committed. For this consumer, use {other}."
+        )
+    if is_async and type(consumer).__module__.startswith("confluent_kafka"):
+        raise TypeError(
+            f"{name} works with aiokafka. The asyncio consumer of confluent-kafka is not "
+            "supported."
+        )
+
+
 def _refuse_auto_commit(consumer: Any) -> None:
     # confluent-kafka does not let anybody read its configuration back.
     config = getattr(consumer, "config", None)
@@ -369,6 +421,10 @@ def process(
     consumer is moved back so that the next poll returns the failed message again.
     The other partitions go on.
 
+    The handler is a normal function, and **a message is done when it returns**. One
+    that only starts the work, in a thread or a task, loses the message if that
+    work fails. An async handler is refused; see `process_async`.
+
     Returns the messages that failed, at most one for each partition. **Wait a
     little before polling again when there are any**, or a handler that fails at
     once becomes a busy loop. A message that can never succeed holds its partition
@@ -386,20 +442,35 @@ def process(
     confluent-kafka's can't be read, so that one is yours to get right.
 
     Raises:
+        TypeError: the handler or the consumer is async. If only a handler's
+            return value shows it, the batch stops there: nothing is committed
+            and the consumer is moved back to that message.
         ValueError: the consumer has auto-commit on.
         Exception: whatever the client raises when the commit fails, most often
             because the partition was taken away while the batch ran. Nothing is
             lost: the messages come again and those that are done are not repeated.
     """
+    if _calls(
+        handler,
+        inspect.iscoroutinefunction,
+        inspect.isgeneratorfunction,
+        inspect.isasyncgenfunction,
+    ):
+        raise TypeError(
+            "process calls the handler and does not await it, so none of this handler's "
+            "body would run. Use process_async for an async def handler, and no yield."
+        )
+    _check_consumer(consumer, is_async=False, name="process")
     _refuse_auto_commit(consumer)
     batch = _Batch(messages)
     try:
         for message in batch.pending():
             try:
-                handler(message)
+                returned = handler(message)
             except Exception as exc:
                 batch.fail(message, exc)
             else:
+                _refuse_unrun(returned)
                 batch.finish(message)
     finally:
         # Also when interrupted: whoever catches a KeyboardInterrupt and polls
@@ -416,7 +487,20 @@ async def process_async(
     """`process` for ``aiokafka``, with an ``async def`` handler.
 
     Takes what ``await consumer.getmany(timeout_ms=1000)`` returned.
+
+    Raises:
+        TypeError: the handler is not an ``async def``, or the consumer is not an
+            async one. A lambda that returns a coroutine is refused too, because
+            that can't be told from a sync handler before it has run.
+        ValueError: the consumer has auto-commit on.
+        Exception: whatever the client raises when the commit fails, as in `process`.
     """
+    if not _calls(handler, inspect.iscoroutinefunction):
+        raise TypeError(
+            "process_async needs an async def handler. A sync one would block the event "
+            "loop, have its effect, and then fail when its result is awaited."
+        )
+    _check_consumer(consumer, is_async=True, name="process_async")
     _refuse_auto_commit(consumer)
     batch = _Batch(messages)
     try:
@@ -450,11 +534,13 @@ def skip(consumer: Any, message: Any) -> None:
     a dead-letter topic first. **Its effect did not run, or, if its record is
     `UNKNOWN`, may have run**, and Kafka will not deliver it again.
     """
+    _check_consumer(consumer, is_async=False, name="skip")
     _commit(consumer, [message])
     _seek(consumer, message, _field(message, "offset") + 1)
 
 
 async def skip_async(consumer: Any, message: Any) -> None:
     """`skip` for ``aiokafka``."""
+    _check_consumer(consumer, is_async=True, name="skip_async")
     await _commit_async(consumer, [message])
     _seek(consumer, message, message.offset + 1)

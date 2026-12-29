@@ -11,6 +11,7 @@ Set JUSTONCE_TEST_KAFKA_BOOTSTRAP to run it.
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import time
 import uuid
@@ -291,18 +292,177 @@ def test_a_commit_refused_for_one_partition_is_not_ignored(confluent: Any) -> No
         process(consumer, batch((0, 5)), lambda m: None)
 
 
+class FakeAsyncConsumer(FakeConsumer):
+    """aiokafka's shape: `commit` is a coroutine function, and `seek` is not."""
+
+    async def commit(self, offsets: Any) -> None:  # type: ignore[override]
+        self.committed.update({place.partition: offset for place, offset in offsets.items()})
+
+
+def test_auto_commit_is_refused_where_it_can_be_seen() -> None:
+    kafka_python, aiokafka = FakeConsumer(), FakeAsyncConsumer()
+    kafka_python.config = {"enable_auto_commit": True}  # type: ignore[attr-defined]
+    aiokafka._enable_auto_commit = True  # type: ignore[attr-defined]
+
+    with pytest.raises(ValueError, match="enable_auto_commit=False"):
+        process(kafka_python, [record(5)], lambda m: None)
+    with pytest.raises(ValueError, match="enable_auto_commit=False"):
+        asyncio.run(process_async(aiokafka, [record(5)], nothing))
+
+
+# --- sync and async, mixed up -------------------------------------------------
+#
+# Calling an async function runs none of it. It returns a coroutine and raises
+# nothing, so a loop that does not look commits a message nobody handled.
+
+
+async def nothing(message: Any) -> None: ...
+
+
+class AsyncCall:
+    def __init__(self, seen: list[int]) -> None:
+        self.seen = seen
+
+    async def __call__(self, message: Any) -> None:
+        self.seen.append(message.offset())
+
+
+def yields(message: Any) -> Any:
+    yield message
+
+
+async def yields_async(message: Any) -> Any:
+    yield message
+
+
+@pytest.mark.filterwarnings("error")
 @pytest.mark.parametrize(
-    "consumer",
+    "handler",
     [
-        type("KafkaPython", (), {"config": {"enable_auto_commit": True}})(),
-        type("Aiokafka", (), {"_enable_auto_commit": True})(),
+        nothing,
+        functools.partial(nothing),
+        AsyncCall([]),
+        functools.partial(AsyncCall([])),
+        yields,
+        yields_async,
     ],
+    ids=["async def", "partial", "__call__", "partial __call__", "generator", "async generator"],
 )
-def test_auto_commit_is_refused_where_it_can_be_seen(consumer: Any) -> None:
-    with pytest.raises(ValueError, match="enable_auto_commit=False"):
-        process(consumer, [record(5)], lambda m: None)
-    with pytest.raises(ValueError, match="enable_auto_commit=False"):
-        asyncio.run(process_async(consumer, [record(5)], lambda m: asyncio.sleep(0)))
+def test_process_refuses_an_async_handler_before_anything_runs(handler: Any) -> None:
+    consumer = FakeConsumer()
+
+    with pytest.raises(TypeError, match="process_async"):
+        process(consumer, batch((0, 5)), handler)
+    with pytest.raises(TypeError, match="process_async"):
+        process(consumer, [], handler)  # at the first poll, not at the first message
+
+    assert (consumer.committed, consumer.moved_to) == ({}, {})
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("returned", [nothing, yields, yields_async], ids=lambda f: f.__name__)
+def test_a_handler_that_only_returns_a_coroutine_did_not_handle_the_message(
+    confluent: Any, returned: Any
+) -> None:
+    """What the check at the start cannot see: a plain function that hands one back."""
+    consumer = FakeConsumer()
+
+    def handler(message: Any) -> Any:
+        return returned(message) if message.offset() == 5 else None
+
+    with pytest.raises(TypeError, match="process_async"):
+        process(consumer, batch((0, 4), (0, 5), (0, 6), (1, 8)), handler)
+
+    assert consumer.committed == {}
+    assert consumer.moved_to == {0: 5, 1: 8}
+
+
+@pytest.mark.parametrize(
+    "handler", [lambda m: None, lambda m: nothing(m)], ids=["sync", "returns a coroutine"]
+)
+def test_process_async_refuses_a_handler_that_is_not_async(handler: Any) -> None:
+    """A sync one would have its effect and then fail, again and again."""
+    ran: list[int] = []
+
+    def counted(message: Any) -> Any:
+        ran.append(1)
+        return handler(message)
+
+    with pytest.raises(TypeError, match="async def"):
+        asyncio.run(process_async(FakeAsyncConsumer(), [record(5)], counted))
+
+    assert ran == []
+
+
+@pytest.mark.filterwarnings("error")
+def test_an_async_consumer_needs_process_async(engine: Idempotent) -> None:
+    """Its commit would return a coroutine, and the offset would never move."""
+    ran: list[int] = []
+
+    with pytest.raises(TypeError, match="process_async"):
+        process(FakeAsyncConsumer(), [record(5)], lambda m: ran.append(1))
+    with pytest.raises(TypeError, match="skip_async"):
+        skip(FakeAsyncConsumer(), record(5))
+
+    assert ran == []
+
+
+def test_a_sync_consumer_needs_process() -> None:
+    ran: list[int] = []
+
+    async def handler(message: Any) -> None:
+        ran.append(1)
+
+    with pytest.raises(TypeError, match="use process"):
+        asyncio.run(process_async(FakeConsumer(), [record(5)], handler))
+    with pytest.raises(TypeError, match="use skip"):
+        asyncio.run(skip_async(FakeConsumer(), record(5)))
+
+    assert ran == []
+
+
+def test_the_asyncio_consumer_of_confluent_kafka_is_refused() -> None:
+    """Its messages and its seek are not aiokafka's, so nothing here would fit."""
+    kind = type("AIOConsumer", (FakeAsyncConsumer,), {"__module__": "confluent_kafka.aio"})
+
+    with pytest.raises(TypeError, match="not supported"):
+        asyncio.run(process_async(kind(), [], nothing))
+
+
+@pytest.mark.parametrize("store_response", [True, False])
+@pytest.mark.parametrize("shape", ["async __call__", "partial"])
+async def test_an_async_callable_is_guarded_by_the_async_engine(
+    shape: str, store_response: bool
+) -> None:
+    """Taken for a sync one, its key would be marked done without the effect."""
+    seen: list[int] = []
+    target: Any = AsyncCall(seen)
+    if shape == "partial":
+
+        async def two(seen: list[int], message: Any) -> None:
+            seen.append(message.offset())
+
+        target = functools.partial(two, seen)
+    engine = AsyncIdempotent(MemoryStore(), store_response=store_response)
+    charge = idempotent_consumer(group="billing", engine=engine)(target)
+
+    await charge(ConfluentMessage(record(5)))
+    await charge(ConfluentMessage(record(5)))
+
+    assert seen == [5]
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("store_response", [True, False])
+def test_a_sync_handler_that_returns_a_coroutine_leaves_no_record(store_response: bool) -> None:
+    """The effect did not run, so the key must stay free: not succeeded, not UNKNOWN."""
+    engine = Idempotent(MemoryStore(), store_response=store_response)
+    charge = idempotent_consumer(key=lambda m: "k", engine=engine)(lambda m: nothing(m))
+
+    with pytest.raises(TypeError, match="never ran"):
+        charge(record(5))
+
+    assert engine.lookup("k") is None
 
 
 # --- a real broker -----------------------------------------------------------

@@ -1257,7 +1257,9 @@ It takes what your client's poll returned: `consumer.consume(...)` or
 `[consumer.poll(1.0)]` from confluent-kafka, `consumer.poll(...)` from
 kafka-python, and `await process_async(consumer, await consumer.getmany(...),
 handler)` for aiokafka with an `async def` handler. There is no extra to install;
-it uses the client you already have.
+it uses the client you already have. A message is done when its handler returns,
+so finish the work in there. An async handler given to `process` is refused:
+calling it only makes a coroutine, and none of it would run.
 
 **Choose the key.** Give exactly one of these:
 
