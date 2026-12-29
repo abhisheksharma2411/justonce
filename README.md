@@ -589,6 +589,63 @@ operation="refund")` answers from stored webhooks instead. Each signature is
 checked against the raw body first, and a delivery that fails is ignored and
 listed in `provider.rejected`. Pass a list of secrets while rotating one.
 
+### PayPal: an id it may forget within hours
+
+PayPal answers a POST whose `PayPal-Request-Id` it has seen with the status of the
+first one. It wants a different id for each type of call, so name the call:
+
+```python
+from justonce.providers.paypal import PayPalOrderReconciler, request_id
+
+@justonce.idempotent(key=lambda order_id: operation_key("capture", order_id))
+def capture(order_id):
+    result = client.orders.capture_order(
+        {"id": order_id, "paypal_request_id": request_id("capture")}
+    )
+    return {"id": result.body.id, "status": result.body.status}
+```
+
+**Don't count on the id for long.** For orders, PayPal's
+[Python SDK](https://github.com/paypal/PayPal-Python-Server-SDK/blob/2.4.0/doc/controllers/orders.md)
+and its [API specification of April 2026](https://github.com/paypal/paypal-rest-api-specifications/blob/9f0f52810ae2/openapi/checkout_orders_v2.json)
+say it is kept for 6 hours, or up to 72 if you ask PayPal. The
+[current reference](https://developer.paypal.com/api/orders/v2/schema.json) names no
+time. justonce keeps a key for 30 days. What stops a duplicate later depends on the
+call:
+
+| Call | After PayPal forgot the id |
+|---|---|
+| Capture or authorise an order | PayPal refuses a second one: [`ORDER_ALREADY_CAPTURED`](https://developer.paypal.com/api/rest/reference/orders/v2/errors/) |
+| Create and pay an order in one call (card, saved payment method) | **A second order and a second payment**, unless the purchase unit has your own `invoice_id`. By default PayPal refuses one that was used before |
+| Payout | The id is kept for [30 days](https://developer.paypal.com/api/payments.payouts-batch/v1/schema.json), and a `sender_batch_id` used in the last 30 days is refused |
+| Refund, or capture of an authorization | The SDK says [45 days](https://github.com/paypal/PayPal-Python-Server-SDK/blob/2.4.0/doc/controllers/payments.md), the reference names no time. Both can be done in parts, so a repeat can go through. Look before you retry |
+
+A retry that is refused with `ORDER_ALREADY_CAPTURED` has not failed: the first
+capture went through. Read the order and return what it says, or the effect is
+tried and refused for ever.
+
+An `UNKNOWN` capture is settled by reading the order, which works also when PayPal
+has forgotten the id:
+
+```python
+provider = PayPalOrderReconciler(
+    lambda order_id: json.loads(client.orders.get_order({"id": order_id}).text),
+    order_id=lambda record: record.key.rsplit(":", 1)[-1],
+)
+engine.apply_reconciliation(engine.plan_reconciliation(provider))
+```
+
+Captured in full completes the record. Nothing captured, or only declined, releases
+it; that is safe as long as the retry captures **the same order**, because PayPal
+captures an order once. A retry sends the same id, so after a decline it can get the
+same decline back while PayPal remembers it. Anything else stays `UNKNOWN`: a pending
+capture, one purchase unit captured and another not, an order that was saved to be
+captured in parts, an order PayPal no longer has.
+
+There is no lookup for the other calls. `custom_id()` puts the justonce key on the
+payment, where PayPal's transaction and settlement reports show it, for settling
+those by hand with [`justonce resolve`](#retention).
+
 ### What gets stored, and how to encrypt it
 
 **Say this part out loud, because the library used to not.** `complete()` stores
@@ -1460,7 +1517,7 @@ The core is small on purpose. Most of the value is at the edges, and that's wher
 
 - **A store for your database** — MySQL, DynamoDB, MongoDB, Redis, Spanner, D1. The contract is six methods, and [`justonce.conformance`](src/justonce/conformance.py) is an executable version of it. If your store passes the suite, it's correct by this project's definition.
 - **A framework integration** — anything with its own redelivery story. Airflow, Celery, Dramatiq, Kafka, RQ, Flask, Django views, ASGI and AWS Lambda are done.
-- **A provider adapter** — map `justonce` keys onto PayPal, Braintree or Twilio native idempotency, so both sides agree on identity. Adyen, Razorpay and [Stripe](src/justonce/providers/stripe.py) are done; Stripe is the pattern to copy.
+- **A provider adapter** — map `justonce` keys onto Braintree or Twilio native idempotency, so both sides agree on identity. Adyen, PayPal, Razorpay and [Stripe](src/justonce/providers/stripe.py) are done; Stripe is the pattern to copy.
 
 Adding a store is genuinely one file plus one conformance class. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [good first issues](https://github.com/abhisheksharma2411/justonce/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 

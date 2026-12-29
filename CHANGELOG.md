@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **PayPal** (`justonce.providers.paypal`). `request_id` forwards the key as
+  `PayPal-Request-Id`, with a different id for each type of call, as PayPal asks.
+  `PayPalOrderReconciler` settles an `UNKNOWN` capture or authorisation by reading the
+  order, also after PayPal has forgotten the id, which can be within hours.
+  `custom_id` labels a payment with its key. (#20)
 - **Kafka consumers** (`justonce.integrations.kafka`), for confluent-kafka,
   kafka-python and aiokafka. `idempotent_consumer` runs a message handler once per
   business id, or once per record and consumer group. `process` is the loop
