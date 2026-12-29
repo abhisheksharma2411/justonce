@@ -79,6 +79,11 @@ dev = [
     # MySQL 8.4, whose default caching_sha2_password auth needs the RSA extra
     # over plain TCP.
     "pymysql[rsa]>=1.1",
+    # Tests only: the Kafka integration imports whichever of these the consumer
+    # comes from, and the tests drive all three against a real broker.
+    "confluent-kafka>=2.3",
+    "kafka-python>=2.1",
+    "aiokafka>=0.10",
     # The SDK, not just the API: the tracing tests assert against real spans,
     # because OpenTelemetry's own rules (attribute types, a span ended twice,
     # a start after an end) are what a mock would happily accept.
@@ -119,7 +124,7 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [[tool.mypy.overrides]]
-module = ["django.*", "celery.*", "flask_login.*", "pymysql.*", "boto3.*", "botocore.*", "airflow.*"]
+module = ["django.*", "celery.*", "flask_login.*", "pymysql.*", "boto3.*", "botocore.*", "airflow.*", "kafka.*", "aiokafka.*", "confluent_kafka.*"]
 ignore_missing_imports = true
 
 [tool.mypy]
