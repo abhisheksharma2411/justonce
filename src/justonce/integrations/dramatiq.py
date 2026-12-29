@@ -34,9 +34,9 @@ the other way to get it wrong — an actor that was never decorated at all.
 from __future__ import annotations
 
 import functools
-import inspect
 from typing import Any, Callable
 
+from .._unfinished import refuse_async
 from ..core import Idempotent
 from ..keys import operation_key
 
@@ -140,13 +140,7 @@ def idempotent_actor(
                 "underneath: Dramatiq registers whatever function it is given, "
                 "and from above, the function it registered is the bare one."
             )
-        if inspect.iscoroutinefunction(target):
-            raise TypeError(
-                f"@idempotent_actor does not support async actors yet; "
-                f"{target.__name__} is an async def. Wrapping it would record the "
-                "unawaited coroutine as the effect's result, and the body would "
-                "never run at all."
-            )
+        refuse_async(target, "@idempotent_actor", "It does not support async actors yet.")
 
         @functools.wraps(target)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -159,7 +153,7 @@ def idempotent_actor(
             # message_id a delivery-keyed call is holding, can claim it again.
             result = active.run(
                 effect_key,
-                lambda: target(*args, **kwargs),
+                functools.partial(target, *args, **kwargs),
                 payload=fingerprint,
                 retry_on_failure=True,
                 ttl_seconds=ttl_seconds,

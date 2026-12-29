@@ -55,6 +55,7 @@ from __future__ import annotations
 import functools
 from typing import Any, Callable
 
+from .._unfinished import refuse_async
 from ..core import Idempotent
 from ..keys import operation_key
 
@@ -199,6 +200,12 @@ def idempotent_handler(
     """
 
     def decorate(target: Callable[..., Any]) -> Callable[..., Any]:
+        refuse_async(
+            target,
+            "@idempotent_handler",
+            "Lambda does not await a handler either; use asyncio.run in it.",
+        )
+
         @functools.wraps(target)
         def wrapper(event: dict[str, Any], context: Any = None) -> Any:
             active = engine if engine is not None else _default_engine()
@@ -206,7 +213,7 @@ def idempotent_handler(
             fingerprint = payload(event, context) if payload is not None else event
             result = active.run(
                 effect_key,
-                lambda: target(event, context),
+                functools.partial(target, event, context),
                 payload=fingerprint,
                 retry_on_failure=True,
                 ttl_seconds=ttl_seconds,
@@ -267,6 +274,12 @@ def idempotent_sqs_handler(
     """
 
     def decorate(target: Callable[..., Any]) -> Callable[..., Any]:
+        refuse_async(
+            target,
+            "@idempotent_sqs_handler",
+            "Lambda does not await a handler either; use asyncio.run in it.",
+        )
+
         @functools.wraps(target)
         def wrapper(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
             active = engine if engine is not None else _default_engine()

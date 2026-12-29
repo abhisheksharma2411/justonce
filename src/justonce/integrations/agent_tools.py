@@ -50,6 +50,7 @@ import json
 from collections.abc import Collection, Iterator, Mapping
 from typing import Any, Callable, cast
 
+from .._unfinished import is_async as calls_async
 from ..asyncio import AsyncIdempotent, get_default_async
 from ..core import Idempotent
 from ..keys import operation_key
@@ -239,7 +240,7 @@ def idempotent_tool(
             # A typo here would leave the parameter in the key, and with it the
             # per-attempt value it was meant to exclude — dedup quietly off.
             raise TypeError(f"ignore= names {sorted(unknown)}, which {tool_name} does not take")
-        is_async = inspect.iscoroutinefunction(func)
+        is_async = calls_async(func)
         if engine is not None and isinstance(engine, AsyncIdempotent) != is_async:
             raise TypeError(
                 f"{tool_name} is {'async' if is_async else 'sync'} but engine= is "
@@ -271,7 +272,7 @@ def idempotent_tool(
                 )
                 result = await active.run(
                     key,
-                    lambda: func(*args, **kwargs),
+                    functools.partial(func, *args, **kwargs),
                     payload=arguments,
                     retry_on_failure=retry_on_failure,
                     ttl_seconds=ttl_seconds,
@@ -287,7 +288,7 @@ def idempotent_tool(
             active = cast(Idempotent, engine) if engine is not None else _default_engine()
             result = active.run(
                 key,
-                lambda: func(*args, **kwargs),
+                functools.partial(func, *args, **kwargs),
                 payload=arguments,
                 retry_on_failure=retry_on_failure,
                 ttl_seconds=ttl_seconds,

@@ -48,10 +48,10 @@ from __future__ import annotations
 
 import datetime as dt
 import functools
-import inspect
 from collections.abc import Mapping
 from typing import Any, Callable
 
+from .._unfinished import refuse_async
 from ..core import Idempotent
 from ..decorators import _default_payload, get_default
 from ..keys import operation_key
@@ -184,8 +184,7 @@ def idempotent_task(
                 "put @idempotent_task under @task, next to the function. Above it, it "
                 "would guard declaring the task when the DAG is parsed, not running it."
             )
-        if inspect.iscoroutinefunction(target):
-            raise TypeError("@idempotent_task does not support async def tasks")
+        refuse_async(target, "@idempotent_task", "It does not support async def tasks.")
 
         @functools.wraps(target)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -203,7 +202,7 @@ def idempotent_task(
                 active = engine if isinstance(engine, Idempotent) else engine()
             return active.run(
                 effect_key,
-                lambda: target(*args, **kwargs),
+                functools.partial(target, *args, **kwargs),
                 payload=body,
                 retry_on_failure=True,
                 ttl_seconds=lease,
