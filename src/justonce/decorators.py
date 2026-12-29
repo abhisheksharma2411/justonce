@@ -14,6 +14,7 @@ from __future__ import annotations
 import functools
 from typing import Any, Callable, TypeVar
 
+from ._unfinished import refuse_async
 from .core import Idempotent, Result
 from .stores.base import Store
 
@@ -73,9 +74,15 @@ def idempotent(
             batch job should not share a lease.
         retention_seconds: replay window for this operation's records, likewise.
             `None` for either inherits the engine's value; see `Idempotent.run`.
+
+    Raises:
+        TypeError: at decoration time, for an ``async def``. Its body would not
+            run inside the claim.
     """
 
     def decorate(func: F) -> F:
+        refuse_async(func, "@idempotent", "Use @async_idempotent.")
+
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             eng = engine or get_default()
@@ -83,7 +90,7 @@ def idempotent(
             body = payload(*args, **kwargs) if payload else _default_payload(args, kwargs)
             result: Result = eng.run(
                 derived,
-                lambda: func(*args, **kwargs),
+                functools.partial(func, *args, **kwargs),
                 payload=body,
                 retry_on_failure=retry_on_failure,
                 ttl_seconds=ttl_seconds,

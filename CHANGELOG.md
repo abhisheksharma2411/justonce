@@ -14,6 +14,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PayPalOrderReconciler` settles an `UNKNOWN` capture or authorisation by reading the
   order, also after PayPal has forgotten the id, which can be within hours.
   `custom_id` labels a payment with its key. (#20)
+- **Kafka consumers** (`justonce.integrations.kafka`), for confluent-kafka,
+  kafka-python and aiokafka. `idempotent_consumer` runs a message handler once per
+  business id, or once per record and consumer group. `process` is the loop
+  around it: it commits a partition only up to its first message that is not
+  done, so a failed message is delivered again and not lost to a later commit.
+  `skip` gives up on one message.
+
+## [0.3.1] — 2026-12-28
+
+**Upgrade if you use `AsyncIdempotent.run`, or `store_response=False` with async
+code.** The first could run an effect more than once, the second could record one
+that never ran. Nothing to do for the upgrade: the tables are the same. One thing can
+behave differently, see Changed.
+
+**Check your data if you used one of these.** justonce can't find the affected
+effects for you: the first kind looks like any other success, and the second left no
+record.
+
+- **In 0.3.0: the sync engine with an `async def` effect and
+  `store_response=False`.** The key was recorded as succeeded and the effect may
+  never have run. This includes `@idempotent` and the Celery and AWS Lambda wrappers
+  on an async function, and those and the RQ and Dramatiq wrappers on an object with
+  an async `__call__`. `idempotent_sqs_handler` on an `async def` handler reported no
+  failure, so SQS deleted the message. Look for keys that succeeded and have nothing
+  at the provider. If your code awaited what the call returned, the effect did run,
+  but after it was recorded.
+- **In 0.3.0 and every release before it: `AsyncIdempotent.run` with an effect that is not
+  async**, for example `engine.run(key, lambda: charge(order))`. **The effect may have
+  run more than once.** Every call ran it, raised a `TypeError` and released the key.
+  Look for duplicates at the provider wherever you saw `can't be used in 'await'
+  expression`.
+
+With the default `store_response=True`, an async effect in the sync engine left the
+key `UNKNOWN` instead, although it had not run. `justonce unresolved` lists those.
+
+### Fixed
+
+- **An `async def` effect is refused by the sync engine** with a `TypeError`, before
+  anything is claimed. `@idempotent` and the wrappers refuse it when the function is
+  defined, so a mistake shows at import. Partials and objects with an async
+  `__call__` are recognised too.
+- **An effect that returned a coroutine, a task or a future leaves the key
+  `UNKNOWN`** and raises a `TypeError` that says so. It was recorded as succeeded with
+  `store_response=False`. The key is not released, because the function that returned
+  it did run and may have done part of its work. Both engines do this, and Flask and
+  Django views that did not finish are no longer run again.
+- **`AsyncIdempotent.run` records a sync effect** like any other instead of
+  releasing its key.
+
+### Changed
+
+- **A function with a `yield` is refused as an effect when nothing would iterate it**:
+  with the default codec, where it always ended as `UNKNOWN`, and with
+  `store_response=False`, where it was recorded as succeeded before its body ran. With
+  `store_response=False`, code that iterated `result.value` itself worked in 0.3.0;
+  return the generator from a normal function to keep that. A codec that turns the
+  generator into a list still works.
 
 ## [0.3.0] — 2026-12-26
 
@@ -814,7 +871,8 @@ conformance suite.
 [#66]: https://github.com/abhisheksharma2411/justonce/pull/66
 [#67]: https://github.com/abhisheksharma2411/justonce/pull/67
 [#68]: https://github.com/abhisheksharma2411/justonce/pull/68
-[Unreleased]: https://github.com/abhisheksharma2411/justonce/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/abhisheksharma2411/justonce/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/abhisheksharma2411/justonce/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/abhisheksharma2411/justonce/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/abhisheksharma2411/justonce/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/abhisheksharma2411/justonce/releases/tag/v0.1.0

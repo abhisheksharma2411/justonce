@@ -70,6 +70,8 @@ from typing import Any, Callable, cast
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.http.request import RawPostDataException
 
+from .._unfinished import is_async as calls_async
+from .._unfinished import name_of
 from ..asyncio import AsyncIdempotent, get_default_async
 from ..core import Idempotent
 from ..errors import KeyReuseError, OperationInFlightError
@@ -146,10 +148,10 @@ def idempotent_view(
     build_key = key if key is not None else _default_key
 
     def decorate(target: Callable[..., Any]) -> Callable[..., Any]:
-        is_async = inspect.iscoroutinefunction(target)
+        is_async = calls_async(target)
         if engine is not None and isinstance(engine, AsyncIdempotent) != is_async:
             raise TypeError(
-                f"{target.__name__} is {'async' if is_async else 'sync'} but engine= is "
+                f"{name_of(target)} is {'async' if is_async else 'sync'} but engine= is "
                 f"{type(engine).__name__}; use "
                 f"{'AsyncIdempotent' if is_async else 'Idempotent'} for this view"
             )
@@ -169,8 +171,10 @@ def idempotent_view(
                 payload = _payload(request)
                 live: list[HttpResponse] = []
 
-                async def effect() -> dict[str, Any]:
+                async def effect() -> Any:
                     response = await target(request, *args, **kwargs)
+                    if inspect.isawaitable(response):
+                        return response  # not finished, which is for the engine to judge
                     live.append(response)
                     return _recordable(response, cacheable, keep)
 
@@ -207,8 +211,10 @@ def idempotent_view(
             # and all. Only the copy bound for the ledger is filtered.
             live: list[HttpResponse] = []
 
-            def effect() -> dict[str, Any]:
+            def effect() -> Any:
                 response = target(request, *args, **kwargs)
+                if inspect.isawaitable(response):
+                    return response  # not finished, which is for the engine to judge
                 live.append(response)
                 return _recordable(response, cacheable, keep)
 

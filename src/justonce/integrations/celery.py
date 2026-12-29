@@ -34,6 +34,7 @@ from __future__ import annotations
 import functools
 from typing import Any, Callable
 
+from .._unfinished import refuse_async
 from ..core import Idempotent
 from ..keys import operation_key
 
@@ -111,6 +112,8 @@ def idempotent_task(
     """
 
     def decorate(target: Callable[..., Any]) -> Callable[..., Any]:
+        refuse_async(target, "@idempotent_task", "Celery does not await tasks either.")
+
         @functools.wraps(target)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             active = engine if engine is not None else _default_engine()
@@ -126,7 +129,7 @@ def idempotent_task(
             # finds the key taken and cannot run.
             result = active.run(
                 effect_key,
-                lambda: target(*args, **kwargs),
+                functools.partial(target, *args, **kwargs),
                 payload=fingerprint,
                 retry_on_failure=True,
                 ttl_seconds=ttl_seconds,

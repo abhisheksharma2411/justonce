@@ -69,6 +69,29 @@ jobs:
           --health-timeout 5s
           --health-retries 30
 
+      # One node that is its own controller. The image's defaults want three
+      # replicas for the internal topics, which one broker cannot give them.
+      kafka:
+        image: apache/kafka:3.9.0
+        ports: ["9092:9092"]
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:9092"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
+
     steps:
       - uses: actions/checkout@v4
 
@@ -94,13 +117,14 @@ jobs:
       - name: Lint
         run: ruff check src tests
 
-      - name: Test (SQLite + Postgres + MySQL + Redis + MongoDB + DynamoDB conformance)
+      - name: Test (SQLite + Postgres + MySQL + Redis + MongoDB + DynamoDB conformance, Kafka)
         env:
           JUSTONCE_TEST_MYSQL_URL: mysql+pymysql://root:root@127.0.0.1:3306/justonce_test
           JUSTONCE_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/justonce_test
           JUSTONCE_TEST_REDIS_URL: redis://localhost:6379/0
           JUSTONCE_TEST_MONGO_URL: mongodb://localhost:27017
           JUSTONCE_TEST_DYNAMODB_URL: http://localhost:8000
+          JUSTONCE_TEST_KAFKA_BOOTSTRAP: 127.0.0.1:9092
         run: pytest -q --cov=justonce --cov-report=term-missing
 
   # On its own because Airflow pins hundreds of packages, SQLAlchemy among them,

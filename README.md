@@ -221,6 +221,35 @@ if result.deduplicated:
     log.info("already charged", extra={"response": result.value})
 ```
 
+### Async effects
+
+```python
+engine = justonce.AsyncIdempotent(store)
+
+@justonce.async_idempotent(key=lambda order: operation_key("charge", order.id), engine=engine)
+async def charge_customer(order):
+    return await payments.charge(order.customer, order.total)
+```
+
+`Idempotent` and `@idempotent` refuse an `async def`: calling one runs none of it.
+A forgotten `await` inside a normal function is different, because the function
+did run:
+
+```python
+def charge(order):
+    payments.charge(order)       # this happened
+    return write_audit(order)    # async, and nobody awaits it
+```
+
+That raises a `TypeError` and leaves the key `UNKNOWN`. Releasing it would charge
+again on every retry. Check what was done, [settle the key](#reconciliation) and
+add the `await`. A task or a future that the effect returned is treated the same;
+it is not cancelled, because its work may be running.
+
+Work left in a generator is yours. An effect that returns one is recorded when it
+returns, and with `store_response=False` nothing here iterates it, so what the
+generator still does happens outside the claim.
+
 ### Handling the in-flight duplicate
 
 Another worker holds the claim and hasn't finished. Choose deliberately:
@@ -1064,6 +1093,8 @@ Writing your own store? Declare `max_key_length` if your key column has a fixed 
 | Crash *after* effect, *before* recording | Key left `UNKNOWN`; retries refuse until reconciled |
 | Effect raised a transient error | Claim released; a later attempt may retry |
 | Effect raised a permanent error | Key burned; no retry |
+| Effect is an `async def`, given to the sync engine | `TypeError` before the claim; nothing recorded |
+| Effect returned a coroutine, a task or a future | Key left `UNKNOWN`: it ran, and part of the work may be missing |
 | Holder died mid-flight | Claim reclaimable once its lease expires |
 | Effect still running when its lease expires | Another caller can run it too, unless `renew_for_seconds` is set |
 
@@ -1279,6 +1310,71 @@ the engine set by `configure_async`. Decorator order with `@rq.decorators.job`
 does not matter, because RQ imports the job by name and gets the wrapper either
 way.
 
+## Kafka: a commit is a position, not an acknowledgement
+
+A consumer sees a message again when it handled it and did not get to commit: a
+crash, a deploy, a rebalance under a slow handler, an offset reset.
+
+```python
+from justonce.integrations.kafka import idempotent_consumer, process
+
+@idempotent_consumer(key=lambda m: operation_key("charge", order_id(m)))
+def charge(message):
+    provider.charge(order_id(message))
+
+consumer = Consumer({..., "enable.auto.commit": False})
+while running:
+    failed = process(consumer, consumer.consume(100, timeout=1.0), charge)
+    if failed:
+        log.error("will be delivered again: %s", failed)
+        time.sleep(5)
+```
+
+**`process` never commits past a message that is not done.** Kafka has no
+acknowledgement for one message: a commit covers everything before it. In the
+usual loop the handler fails on offset 5, the error is logged, offset 6
+succeeds, its commit says 7, and 5 is gone. `process` commits a partition up to
+its first message that is not done and moves the consumer back to it, so the next
+poll returns it again. The other partitions go on.
+
+**Turn auto-commit off.** It commits what was delivered, handled or not.
+kafka-python and aiokafka consumers that have it on are refused. confluent-kafka
+does not let anybody read that setting, so check yours.
+
+It takes what your client's poll returned: `consumer.consume(...)` or
+`[consumer.poll(1.0)]` from confluent-kafka, `consumer.poll(...)` from
+kafka-python, and `await process_async(consumer, await consumer.getmany(...),
+handler)` for aiokafka with an `async def` handler. There is no extra to install;
+it uses the client you already have. A message is done when its handler returns,
+so finish the work in there. An async handler given to `process` is refused:
+calling it only makes a coroutine, and none of it would run.
+
+**Choose the key.** Give exactly one of these:
+
+| | Runs once per | An event the producer sent twice |
+|---|---|---|
+| `key=` from a business id | intent | runs once |
+| `group="billing"` | record and consumer group | **runs twice**: two records, two offsets |
+
+Use the business id whenever the message has one, and name the effect in the
+key, because two groups that share a key share the effect. `group=` is needed for
+the other one because every group gets every record; without it, the group that
+mails receipts would skip whatever the billing group had handled. That key also
+holds the record's timestamp: offsets start at 0 again when a topic is deleted
+and created again, and the new records must not be taken for the old ones. If your
+producer sets every timestamp to the same value, only a business id helps.
+
+**A message that is not settled holds its partition.** After a rebalance the old
+owner may still be running the effect, so the new owner gets
+`OperationInFlightError`, commits nothing and tries again. If that owner died, the
+partition waits for its lease: fifteen minutes with the default, so use a short
+`ttl_seconds` with `renew_for_seconds`. An `UNKNOWN` record holds the partition
+until it is [reconciled](#reconciliation). For a message that can never succeed,
+send it to a dead-letter topic and call `skip(consumer, message)`.
+
+Keep `retention_seconds` longer than the topic keeps its records. An offset
+reset reads all of them again.
+
 ## Airflow: tasks that are cleared and run again
 
 Clearing a run is how you recover it in Airflow, and every task in it runs
@@ -1420,7 +1516,7 @@ in-flight (409) paths.
 The core is small on purpose. Most of the value is at the edges, and that's where help is most useful:
 
 - **A store for your database** — MySQL, DynamoDB, MongoDB, Redis, Spanner, D1. The contract is six methods, and [`justonce.conformance`](src/justonce/conformance.py) is an executable version of it. If your store passes the suite, it's correct by this project's definition.
-- **A framework integration** — anything with its own redelivery story. Airflow, Celery, Dramatiq, RQ, Flask, Django views, ASGI and AWS Lambda are done.
+- **A framework integration** — anything with its own redelivery story. Airflow, Celery, Dramatiq, Kafka, RQ, Flask, Django views, ASGI and AWS Lambda are done.
 - **A provider adapter** — map `justonce` keys onto Braintree or Twilio native idempotency, so both sides agree on identity. Adyen, PayPal, Razorpay and [Stripe](src/justonce/providers/stripe.py) are done; Stripe is the pattern to copy.
 
 Adding a store is genuinely one file plus one conformance class. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [good first issues](https://github.com/abhisheksharma2411/justonce/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).

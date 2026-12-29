@@ -14,8 +14,9 @@ duration of the effect.
 from __future__ import annotations
 
 import contextvars
+import inspect
 from collections.abc import Awaitable
-from typing import Callable, TypeVar
+from typing import Callable, TypeVar, cast
 
 __all__ = ["current_key"]
 
@@ -53,6 +54,10 @@ def call_with_key(key: str, effect: Callable[[], T]) -> T:
 async def await_with_key(key: str, effect: Callable[[], Awaitable[T]]) -> T:
     token = _current.set(key)
     try:
-        return await effect()
+        value = effect()
+        # A sync effect has already happened. Awaiting its result would raise, the
+        # engine would release the key as for a failure, and the retry would
+        # apply the effect again.
+        return await value if inspect.isawaitable(value) else cast(T, value)
     finally:
         _current.reset(token)
