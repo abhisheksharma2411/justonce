@@ -7,6 +7,7 @@ looks for exceptions recorded a success, and every retry was skipped.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 from collections.abc import Callable
 from typing import Any
@@ -20,7 +21,16 @@ from justonce.machine import OnStoreUnavailable
 from justonce.stores import MemoryStore, SqliteStore
 from justonce.stores.base import State
 
-pytestmark = pytest.mark.filterwarnings("error")
+#: A coroutine that nobody closed is a leftover of the engine, and fails the test.
+#: Python reports it while it frees the coroutine, where an exception cannot be
+#: raised, so pytest turns it into a warning of its own and that needs a filter too.
+#: Only this one: something another test left open must not fail a test here.
+pytestmark = [
+    pytest.mark.filterwarnings("error:coroutine .* was never awaited:RuntimeWarning"),
+    pytest.mark.filterwarnings(
+        "error:(?s).*was never awaited:pytest.PytestUnraisableExceptionWarning"
+    ),
+]
 
 both = pytest.mark.parametrize("store_response", [True, False])
 
@@ -179,13 +189,13 @@ def test_unknown_is_reported_like_any_other() -> None:
 
 
 def test_the_key_is_unknown_with_lease_renewal_too(tmp_path: Any) -> None:
-    store = SqliteStore(str(tmp_path / "effects.db"))
-    engine = Idempotent(store, ttl_seconds=60, renew_for_seconds=600)
+    with contextlib.closing(SqliteStore(str(tmp_path / "effects.db"))) as store:
+        engine = Idempotent(store, ttl_seconds=60, renew_for_seconds=600)
 
-    with pytest.raises(TypeError):
-        engine.run("k", lambda: nothing())
+        with pytest.raises(TypeError):
+            engine.run("k", lambda: nothing())
 
-    assert engine.lookup("k").state is State.UNKNOWN  # type: ignore[union-attr]
+        assert engine.lookup("k").state is State.UNKNOWN  # type: ignore[union-attr]
 
 
 def test_a_job_that_lost_its_key_does_not_disturb_the_next_one() -> None:
@@ -374,7 +384,9 @@ def test_sqs_keeps_a_message_whose_handler_did_not_run(handler: Any) -> None:
 
 @pytest.mark.parametrize("shape", ["__call__", "partial"])
 async def test_a_wrapper_that_takes_both_kinds_sees_an_async_object(shape: str) -> None:
-    rq = pytest.importorskip("justonce.integrations.rq")
+    pytest.importorskip("rq")
+    from justonce.integrations import rq
+
     ran: list[int] = []
 
     class Charge:
