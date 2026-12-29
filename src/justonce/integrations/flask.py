@@ -39,12 +39,14 @@ flask` absolutely, so this is the real package, not itself.
 from __future__ import annotations
 
 import functools
+import inspect
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Callable, cast
 
 import flask
 from flask import current_app, request
 
+from .._unfinished import refuse_async
 from ..core import Idempotent
 from ..errors import KeyReuseError, OperationInFlightError
 from ._scoping import resolve_key
@@ -177,6 +179,9 @@ def idempotent_view(view: Callable[..., Any]) -> Callable[..., Any]:
     the view.
     """
 
+    # Flask runs an async view itself, but here it is given this wrapper, which is not.
+    refuse_async(view, "@idempotent_view", "Use a sync view, and asyncio.run in it.")
+
     @functools.wraps(view)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         extension = current_app.extensions.get(EXTENSION_KEY)
@@ -203,8 +208,11 @@ def idempotent_view(view: Callable[..., Any]) -> Callable[..., Any]:
         # response has broken the endpoint rather than protected anyone.
         live: list[flask.Response] = []
 
-        def effect() -> dict[str, Any]:
-            response = flask.make_response(view(*args, **kwargs))
+        def effect() -> Any:
+            returned = view(*args, **kwargs)
+            if inspect.isawaitable(returned):
+                return returned  # not finished, which is for the engine to judge
+            response = flask.make_response(returned)
             live.append(response)
             if response.direct_passthrough:
                 # A streamed or file response. `get_data()` on one either

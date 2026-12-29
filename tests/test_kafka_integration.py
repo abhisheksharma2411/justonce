@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from justonce.asyncio import AsyncIdempotent
+from justonce.codecs import ResponseCodec
 from justonce.core import Idempotent
 from justonce.errors import KeyReuseError, OperationInFlightError
 from justonce.integrations.kafka import (
@@ -370,7 +371,7 @@ def test_a_handler_that_only_returns_a_coroutine_did_not_handle_the_message(
     def handler(message: Any) -> Any:
         return returned(message) if message.offset() == 5 else None
 
-    with pytest.raises(TypeError, match="process_async"):
+    with pytest.raises(TypeError, match="may have done a part of its work"):
         process(consumer, batch((0, 4), (0, 5), (0, 6), (1, 8)), handler)
 
     assert consumer.committed == {}
@@ -454,15 +455,76 @@ async def test_an_async_callable_is_guarded_by_the_async_engine(
 
 @pytest.mark.filterwarnings("error")
 @pytest.mark.parametrize("store_response", [True, False])
-def test_a_sync_handler_that_returns_a_coroutine_leaves_no_record(store_response: bool) -> None:
-    """The effect did not run, so the key must stay free: not succeeded, not UNKNOWN."""
+def test_a_handler_that_forgot_an_await_holds_its_message_and_is_not_repeated(
+    confluent: Any, store_response: bool
+) -> None:
+    """It may have charged before it returned the coroutine, so the key is UNKNOWN."""
     engine = Idempotent(MemoryStore(), store_response=store_response)
-    charge = idempotent_consumer(key=lambda m: "k", engine=engine)(lambda m: nothing(m))
+    consumer, charges = FakeConsumer(), []
 
-    with pytest.raises(TypeError, match="never ran"):
-        charge(record(5))
+    @idempotent_consumer(key=lambda m: "k", engine=engine)
+    def charge(message: Any) -> Any:
+        charges.append(1)
+        return nothing(message)
 
-    assert engine.lookup("k") is None
+    first = process(consumer, batch((0, 5)), charge)
+    again = process(consumer, batch((0, 5)), charge)
+
+    assert "may have done a part of its work" in str(first[0].error)
+    assert isinstance(again[0].error, OperationInFlightError)
+    assert charges == [1]
+    assert (consumer.committed, consumer.moved_to) == ({}, {0: 5})
+
+
+@pytest.mark.filterwarnings("error")
+def test_process_async_looks_at_what_the_handler_returned_too() -> None:
+    consumer = FakeAsyncConsumer()
+
+    async def handler(message: Any) -> Any:
+        return nothing(message)
+
+    with pytest.raises(TypeError, match="may have done a part of its work"):
+        asyncio.run(process_async(consumer, [record(5)], handler))
+
+    assert consumer.committed == {}
+
+
+def test_a_task_is_not_called_done_and_not_cancelled(confluent: Any) -> None:
+    async def scenario() -> None:
+        consumer, done, tasks = FakeConsumer(), [], []
+
+        async def charge() -> None:
+            done.append(1)
+
+        def handler(message: Any) -> Any:
+            tasks.append(asyncio.ensure_future(charge()))
+            return tasks[0]
+
+        with pytest.raises(TypeError, match="returned a Task"):
+            process(consumer, batch((0, 5)), handler)
+        await tasks[0]
+
+        assert (done, consumer.committed) == ([1], {})
+
+    asyncio.run(scenario())
+
+
+def test_a_generator_that_the_codec_used_up_is_finished(confluent: Any) -> None:
+    """The body ran, inside the claim. Only one that never started is missing."""
+
+    class ListCodec(ResponseCodec):
+        def encode(self, value: Any) -> Any:
+            return list(value)
+
+    def offsets(message: Any) -> Any:
+        yield message.offset()
+
+    consumer = FakeConsumer()
+    engine = Idempotent(MemoryStore(), codec=ListCodec())
+    handler = idempotent_consumer(key=lambda m: "k", engine=engine)(offsets)
+
+    assert process(consumer, batch((0, 5)), handler) == []
+    assert consumer.committed == {0: 6}
 
 
 # --- a real broker -----------------------------------------------------------

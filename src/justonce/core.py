@@ -33,6 +33,7 @@ from ._renewal import (
     check_renewable,
     claimed_in_time,
 )
+from ._unfinished import check_finished, is_async, refuse_effect
 from .codecs import ResponseCodec
 from .context import call_with_key
 from .errors import (
@@ -203,7 +204,23 @@ class Idempotent:
                 `OnStoreUnavailable.FAIL_CLOSED`.
             StoreBusyError: other callers held the key's lock for too long.
                 Under either policy; the effect did not run.
+            TypeError: `effect` is an ``async def``, which this engine would call
+                without running it, or a function with a ``yield`` that the
+                engine's codec does not iterate. Nothing is recorded. Or it is a
+                normal function that returned something still to be awaited. Then
+                it did run, so the key is left ``UNKNOWN``.
+
+        A normal function that returns a generator is recorded when it returns,
+        and with ``store_response=False`` nothing in here iterates it. Work left in
+        the generator is the caller's, outside the claim.
         """
+        if is_async(effect):
+            raise TypeError(
+                "Idempotent.run calls its effect and does not await it, and this effect is "
+                "an async def: none of its body would run. Nothing was recorded. Use "
+                "AsyncIdempotent."
+            )
+        refuse_effect(effect, "Idempotent.run", self.codec, self.store_response)
         ttl = self.ttl_seconds if ttl_seconds is None else ttl_seconds
         retention = (
             self.retention_seconds if retention_seconds is None else retention_seconds
@@ -265,6 +282,7 @@ class Idempotent:
             # renewal thread must not be taken for an effect that failed.
             renewal.stop()
             held.reported = renewal.lost
+            check_finished(value)
             self._record_outcome(
                 held,
                 State.SUCCEEDED,
@@ -855,7 +873,12 @@ class Idempotent:
         which is why `Result.guarded` is False — that flag is the only record
         the caller gets, so the caller has to be the one to keep it.
         """
-        return Result(value=effect(), executed=True, record=None, guarded=False)
+        return Result(
+            value=check_finished(effect(), recorded=False),
+            executed=True,
+            record=None,
+            guarded=False,
+        )
 
     def _decoded(self, key: str, record: Record | None) -> Record | None:
         """Run the stored response back through the codec before anyone reads it.

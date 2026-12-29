@@ -42,6 +42,8 @@ from collections.abc import Awaitable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Callable, Union, cast
 
+from .._unfinished import is_async as calls_async
+from .._unfinished import name_of, runs_nothing
 from ..asyncio import AsyncIdempotent, get_default_async
 from ..core import Idempotent
 from ..keys import operation_key
@@ -60,33 +62,29 @@ __all__ = [
 Messages = Union[Iterable[Any], Mapping[Any, Iterable[Any]]]
 
 
-def _calls(func: Any, *kinds: Callable[[Any], bool]) -> bool:
-    """Whether calling `func` calls a function of one of these kinds."""
-    while isinstance(func, functools.partial):
-        func = func.func
-    # An object's own __call__ is what runs, and inspect does not look there.
-    return any(kind(func) or kind(type(func).__call__) for kind in kinds)
+def _refuse_unfinished(returned: Any) -> None:
+    """Raise if what a handler returned still has to be awaited or iterated.
 
-
-def _refuse_unrun(returned: Any) -> None:
-    """Raise if a sync handler gave back something that still has to be run.
-
-    Calling an async function, or one with a ``yield`` in it, runs none of its
-    body and raises nothing. Taken for a result, that is an effect recorded as
-    done, or an offset committed, for a message that nobody handled.
+    Nobody here will do that, so part of the work would be missing and its offset
+    committed. With `idempotent_consumer` the engine sees it first.
     """
-    if not (
-        inspect.isawaitable(returned)
-        or inspect.isgenerator(returned)
-        or inspect.isasyncgen(returned)
-    ):
+    if inspect.isgenerator(returned):
+        unfinished = inspect.getgeneratorstate(returned) == inspect.GEN_CREATED
+    else:
+        unfinished = inspect.isawaitable(returned) or inspect.isasyncgen(returned)
+    if not unfinished:
         return
-    if inspect.iscoroutine(returned):
-        returned.close()  # it never will be awaited, and Python would warn about that
+    never_started = (
+        inspect.iscoroutine(returned)
+        and inspect.getcoroutinestate(returned) == inspect.CORO_CREATED
+    )
+    if never_started:
+        returned.close()  # nobody will await it, and Python would warn about that
     raise TypeError(
-        f"the handler returned a {type(returned).__name__}, so its body never ran and "
-        "the message is not done. Make the handler an async def and use process_async, "
-        "or return only after the work is finished."
+        f"the handler returned a {type(returned).__name__} that nobody awaits, so the message "
+        "is not done and will be delivered again. The handler itself ran and may have done "
+        "a part of its work, so check that first. Finish the work before returning, or use "
+        "an async def handler with process_async."
     )
 
 
@@ -186,7 +184,9 @@ def idempotent_consumer(
             everything the topic still holds.
 
     **A raising body always releases the key**, so the redelivery runs it. To
-    give up on a message, use `skip`.
+    give up on a message, use `skip`. A body that returns a coroutine or a task
+    did run, so its key is left `UNKNOWN` and its message stays until that is
+    settled.
 
     Raises:
         TypeError: at decoration time, when neither or both of `key` and `group`
@@ -201,11 +201,10 @@ def idempotent_consumer(
         )
 
     def decorate(target: Callable[..., Any]) -> Callable[..., Any]:
-        is_async = _calls(target, inspect.iscoroutinefunction)
+        is_async = calls_async(target)
         if engine is not None and isinstance(engine, AsyncIdempotent) != is_async:
             raise TypeError(
-                f"{getattr(target, '__name__', target)!s} is "
-                f"{'async' if is_async else 'sync'} but engine= is "
+                f"{name_of(target)} is {'async' if is_async else 'sync'} but engine= is "
                 f"{type(engine).__name__}; use "
                 f"{'AsyncIdempotent' if is_async else 'Idempotent'}"
             )
@@ -226,7 +225,7 @@ def idempotent_consumer(
                 )
                 result = await active.run(
                     effect_key,
-                    lambda: target(message),
+                    functools.partial(target, message),
                     payload=fingerprint,
                     retry_on_failure=True,
                     ttl_seconds=ttl_seconds,
@@ -241,15 +240,9 @@ def idempotent_consumer(
             effect_key, fingerprint = plan(message)
             active = cast(Idempotent, engine) if engine is not None else _default_engine()
 
-            def effect() -> Any:
-                value = target(message)
-                # In here, so that the key is released and not marked as done.
-                _refuse_unrun(value)
-                return value
-
             result = active.run(
                 effect_key,
-                effect,
+                functools.partial(target, message),
                 payload=fingerprint,
                 retry_on_failure=True,
                 ttl_seconds=ttl_seconds,
@@ -332,7 +325,7 @@ def _is_confluent(message: Any) -> bool:
 
 
 def _check_consumer(consumer: Any, *, is_async: bool, name: str) -> None:
-    if _calls(consumer.commit, inspect.iscoroutinefunction) != is_async:
+    if calls_async(consumer.commit) != is_async:
         other = name[: -len("_async")] if is_async else f"{name}_async"
         raise TypeError(
             f"{name} needs {'an async' if is_async else 'a sync'} consumer, and this one "
@@ -431,7 +424,8 @@ def process(
     until somebody fixes the cause or calls `skip`.
 
     An effect that another consumer is still running, after a rebalance, and one
-    whose outcome is `UNKNOWN` are failures too: their handler raises
+    whose outcome is `UNKNOWN`, also because it returned something that nobody
+    awaited, are failures too: their handler raises
     `OperationInFlightError` and the offset stays where it is. The first resolves
     itself. The second waits for `justonce resolve` or a reconciler.
 
@@ -450,12 +444,7 @@ def process(
             because the partition was taken away while the batch ran. Nothing is
             lost: the messages come again and those that are done are not repeated.
     """
-    if _calls(
-        handler,
-        inspect.iscoroutinefunction,
-        inspect.isgeneratorfunction,
-        inspect.isasyncgenfunction,
-    ):
+    if runs_nothing(handler):
         raise TypeError(
             "process calls the handler and does not await it, so none of this handler's "
             "body would run. Use process_async for an async def handler, and no yield."
@@ -470,7 +459,7 @@ def process(
             except Exception as exc:
                 batch.fail(message, exc)
             else:
-                _refuse_unrun(returned)
+                _refuse_unfinished(returned)
                 batch.finish(message)
     finally:
         # Also when interrupted: whoever catches a KeyboardInterrupt and polls
@@ -495,7 +484,7 @@ async def process_async(
         ValueError: the consumer has auto-commit on.
         Exception: whatever the client raises when the commit fails, as in `process`.
     """
-    if not _calls(handler, inspect.iscoroutinefunction):
+    if not calls_async(handler):
         raise TypeError(
             "process_async needs an async def handler. A sync one would block the event "
             "loop, have its effect, and then fail when its result is awaited."
@@ -506,10 +495,11 @@ async def process_async(
     try:
         for message in batch.pending():
             try:
-                await handler(message)
+                returned = await handler(message)
             except Exception as exc:
                 batch.fail(message, exc)
             else:
+                _refuse_unfinished(returned)
                 batch.finish(message)
     finally:
         for message in batch.resume_at():

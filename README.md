@@ -221,6 +221,35 @@ if result.deduplicated:
     log.info("already charged", extra={"response": result.value})
 ```
 
+### Async effects
+
+```python
+engine = justonce.AsyncIdempotent(store)
+
+@justonce.async_idempotent(key=lambda order: operation_key("charge", order.id), engine=engine)
+async def charge_customer(order):
+    return await payments.charge(order.customer, order.total)
+```
+
+`Idempotent` and `@idempotent` refuse an `async def`: calling one runs none of it.
+A forgotten `await` inside a normal function is different, because the function
+did run:
+
+```python
+def charge(order):
+    payments.charge(order)       # this happened
+    return write_audit(order)    # async, and nobody awaits it
+```
+
+That raises a `TypeError` and leaves the key `UNKNOWN`. Releasing it would charge
+again on every retry. Check what was done, [settle the key](#reconciliation) and
+add the `await`. A task or a future that the effect returned is treated the same;
+it is not cancelled, because its work may be running.
+
+Work left in a generator is yours. An effect that returns one is recorded when it
+returns, and with `store_response=False` nothing here iterates it, so what the
+generator still does happens outside the claim.
+
 ### Handling the in-flight duplicate
 
 Another worker holds the claim and hasn't finished. Choose deliberately:
@@ -1007,6 +1036,8 @@ Writing your own store? Declare `max_key_length` if your key column has a fixed 
 | Crash *after* effect, *before* recording | Key left `UNKNOWN`; retries refuse until reconciled |
 | Effect raised a transient error | Claim released; a later attempt may retry |
 | Effect raised a permanent error | Key burned; no retry |
+| Effect is an `async def`, given to the sync engine | `TypeError` before the claim; nothing recorded |
+| Effect returned a coroutine, a task or a future | Key left `UNKNOWN`: it ran, and part of the work may be missing |
 | Holder died mid-flight | Claim reclaimable once its lease expires |
 | Effect still running when its lease expires | Another caller can run it too, unless `renew_for_seconds` is set |
 
