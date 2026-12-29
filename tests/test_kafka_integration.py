@@ -317,6 +317,18 @@ def test_auto_commit_is_refused_where_it_can_be_seen() -> None:
 # nothing, so a loop that does not look commits a message nobody handled.
 
 
+def no_coroutine_left(test: Any) -> Any:
+    """Fail `test` if a coroutine was left that nobody awaited or closed.
+
+    Python reports it while it frees the coroutine, where an exception cannot be
+    raised, so pytest turns it into a warning of its own and that needs a filter
+    too. Only this one: something another test left open must not fail a test here.
+    """
+    for category in ("RuntimeWarning", "pytest.PytestUnraisableExceptionWarning"):
+        test = pytest.mark.filterwarnings(f"error:(?s).*was never awaited:{category}")(test)
+    return test
+
+
 async def nothing(message: Any) -> None: ...
 
 
@@ -336,7 +348,7 @@ async def yields_async(message: Any) -> Any:
     yield message
 
 
-@pytest.mark.filterwarnings("error")
+@no_coroutine_left
 @pytest.mark.parametrize(
     "handler",
     [
@@ -360,7 +372,7 @@ def test_process_refuses_an_async_handler_before_anything_runs(handler: Any) -> 
     assert (consumer.committed, consumer.moved_to) == ({}, {})
 
 
-@pytest.mark.filterwarnings("error")
+@no_coroutine_left
 @pytest.mark.parametrize("returned", [nothing, yields, yields_async], ids=lambda f: f.__name__)
 def test_a_handler_that_only_returns_a_coroutine_did_not_handle_the_message(
     confluent: Any, returned: Any
@@ -395,7 +407,7 @@ def test_process_async_refuses_a_handler_that_is_not_async(handler: Any) -> None
     assert ran == []
 
 
-@pytest.mark.filterwarnings("error")
+@no_coroutine_left
 def test_an_async_consumer_needs_process_async(engine: Idempotent) -> None:
     """Its commit would return a coroutine, and the offset would never move."""
     ran: list[int] = []
@@ -453,7 +465,7 @@ async def test_an_async_callable_is_guarded_by_the_async_engine(
     assert seen == [5]
 
 
-@pytest.mark.filterwarnings("error")
+@no_coroutine_left
 @pytest.mark.parametrize("store_response", [True, False])
 def test_a_handler_that_forgot_an_await_holds_its_message_and_is_not_repeated(
     confluent: Any, store_response: bool
@@ -476,7 +488,7 @@ def test_a_handler_that_forgot_an_await_holds_its_message_and_is_not_repeated(
     assert (consumer.committed, consumer.moved_to) == ({}, {0: 5})
 
 
-@pytest.mark.filterwarnings("error")
+@no_coroutine_left
 def test_process_async_looks_at_what_the_handler_returned_too() -> None:
     consumer = FakeAsyncConsumer()
 
