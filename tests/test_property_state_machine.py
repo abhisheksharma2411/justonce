@@ -6,6 +6,8 @@ from typing import Callable
 
 import pytest
 
+from justonce.stores import MemoryStore, SqliteStore, State, Store
+
 hypothesis = pytest.importorskip("hypothesis")
 from hypothesis import settings  # noqa: E402
 from hypothesis import strategies as st  # noqa: E402
@@ -15,8 +17,6 @@ from hypothesis.stateful import (  # noqa: E402
     invariant,
     rule,
 )
-
-from justonce.stores import MemoryStore, SqliteStore, State, Store
 
 KEYS = st.sampled_from(["k1", "k2", "k3", "k4"])
 HASHES = st.sampled_from(["h1", "h2"])
@@ -40,7 +40,7 @@ class StoreProtocolStateMachine(RuleBasedStateMachine):
     def claim_key(self, key: str, req_hash: str) -> None:
         claim = self.store.claim(key, req_hash, ttl_seconds=60.0)
         if claim.won:
-            # A terminal (SUCCEEDED/FAILED) key or an active IN_PROGRESS key must never be re-claimed.
+            # A terminal or active IN_PROGRESS key must never be re-claimed.
             assert key not in self.terminal_keys
             assert key not in self.active_keys
             self.active_keys.add(key)
@@ -62,7 +62,7 @@ class StoreProtocolStateMachine(RuleBasedStateMachine):
     def fail_key(self, key: str) -> None:
         if key not in self.active_keys:
             return
-        self.store.fail(key)
+        self.store.fail(key, terminal=True)
         self.active_keys.discard(key)
         self.terminal_keys.add(key)
 
@@ -76,7 +76,7 @@ class StoreProtocolStateMachine(RuleBasedStateMachine):
 
     @rule()
     def sweep_old(self) -> None:
-        self.store.sweep(0.0)
+        self.store.sweep()
         # Sweep may remove terminal records, never IN_PROGRESS or UNKNOWN.
         for key in list(self.active_keys):
             rec = self.store.lookup(key)
