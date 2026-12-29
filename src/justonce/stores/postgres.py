@@ -23,6 +23,15 @@ from typing import Any
 from ..errors import StoreError
 from ._connections import DEFAULT_MAX_IDLE, Connections, KeepsConnections, readable
 from ._contention import run_statement
+from ._sql import (
+    DDL,
+    NOW,
+    insert_sql,
+    mark_unknown_sql,
+    sweep_sql,
+    unchanged_clause,
+    unresolved_sql,
+)
 from .base import (
     LIKE_ESCAPE,
     Claim,
@@ -53,22 +62,13 @@ except ImportError as exc:  # pragma: no cover
 #: whenever that transaction opened. `DjangoStore` shares the caller's ambient
 #: transaction by default, which makes that a real deployment rather than a
 #: hypothetical one.
-_NOW = "EXTRACT(EPOCH FROM clock_timestamp())"
+_NOW = NOW["postgresql"]
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS justonce_keys (
-    key           TEXT        PRIMARY KEY,
-    state         TEXT        NOT NULL,
-    request_hash  TEXT        NOT NULL,
-    response      JSONB,
-    attempts      INTEGER     NOT NULL DEFAULT 1,
-    created_at    DOUBLE PRECISION NOT NULL,
-    updated_at    DOUBLE PRECISION NOT NULL,
-    expires_at    DOUBLE PRECISION
-);
-CREATE INDEX IF NOT EXISTS justonce_keys_state_updated
-    ON justonce_keys (state, updated_at);
-"""
+SCHEMA = (
+    DDL["postgresql"]
+    + ";\nCREATE INDEX IF NOT EXISTS justonce_keys_state_updated\n"
+    "    ON justonce_keys (state, updated_at);\n"
+)
 
 #: `response::text` is the point of this list, and the reason it exists instead
 #: of `SELECT *`. psycopg decodes a `jsonb` column for us, which sounds helpful
@@ -84,7 +84,7 @@ _COLUMNS = (
 
 
 #: Holds while a record is the one that was read. See `FencedStore`.
-_UNCHANGED = "AND state = %s AND attempts = %s AND updated_at = %s"
+_UNCHANGED = unchanged_clause("postgresql")
 
 
 class _Psycopg:
@@ -185,13 +185,7 @@ class PostgresStore(KeepsConnections):
                 what = f"postgres claim of {key!r}"
                 row = run_statement(
                     lambda: conn.execute(
-                        f"""
-                        INSERT INTO justonce_keys
-                            (key, state, request_hash, created_at, updated_at, expires_at)
-                        VALUES (%s, %s, %s, {_NOW}, {_NOW}, {_NOW} + %s)
-                        ON CONFLICT (key) DO NOTHING
-                        RETURNING key
-                        """,
+                        insert_sql("postgresql") + " RETURNING key",
                         (key, State.IN_PROGRESS.value, request_hash, ttl_seconds),
                     ).fetchone(),
                     what,
@@ -302,11 +296,7 @@ class PostgresStore(KeepsConnections):
     def mark_unknown(self, key: str) -> None:
         with self._connections.use() as conn:
             conn.execute(
-                f"""
-                UPDATE justonce_keys
-                   SET state = %s, updated_at = {_NOW}, expires_at = NULL
-                 WHERE key = %s
-                """,
+                mark_unknown_sql("postgresql"),
                 (State.UNKNOWN.value, key),
             )
 
@@ -315,35 +305,24 @@ class PostgresStore(KeepsConnections):
             return self._get(conn, key)
 
     def sweep(self, *, before: float | None = None) -> int:
-        cutoff = _NOW if before is None else "%s"
         params: list[Any] = [State.SUCCEEDED.value, State.FAILED.value]
         if before is not None:
             params.append(before)
         with self._connections.use() as conn:
             cur = conn.execute(
-                f"""
-                DELETE FROM justonce_keys
-                 WHERE state IN (%s, %s)
-                   AND expires_at IS NOT NULL
-                   AND expires_at < {cutoff}
-                """,
+                sweep_sql("postgresql", has_before=before is not None),
                 params,
             )
             return int(cur.rowcount)
 
     def unresolved(self, *, older_than: float | None = None, limit: int = 100) -> list[Record]:
-        cutoff = _NOW if older_than is None else "%s"
         params: list[Any] = [State.UNKNOWN.value]
         if older_than is not None:
             params.append(older_than)
         params.append(limit)
         with self._connections.use() as conn:
             rows = conn.execute(
-                f"""
-                SELECT {_COLUMNS} FROM justonce_keys
-                 WHERE state = %s AND updated_at <= {cutoff}
-                 ORDER BY updated_at ASC LIMIT %s
-                """,
+                unresolved_sql("postgresql", cols=_COLUMNS, has_older_than=older_than is not None),
                 params,
             ).fetchall()
         return [self._row(r) for r in rows]

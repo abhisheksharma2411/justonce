@@ -38,6 +38,18 @@ from typing import Any, Callable, Literal, TypeVar
 
 from ..errors import AmbientTransactionError, StoreBusyError, StoreError, UnsupportedByStore
 from ._contention import Contention, contention, run_statement
+from ._sql import DDL as _DDL
+from ._sql import (
+    MYSQL_KEY_LENGTH,
+    TABLE,
+    mark_unknown_sql,
+    reclaim_sql,
+    sweep_sql,
+    unchanged_clause,
+    unresolved_sql,
+)
+from ._sql import NOW as _NOW
+from ._sql import insert_sql as _insert
 from .base import (
     LIKE_ESCAPE,
     Claim,
@@ -58,136 +70,11 @@ except ImportError as exc:  # pragma: no cover
 
 T = TypeVar("T")
 
-TABLE = "justonce_keys"
-
 #: MySQL's error number for a duplicate key (`ER_DUP_ENTRY`).
 _MYSQL_DUP_ENTRY = 1062
 
-#: Longest key, in characters, that the MySQL `key` column holds whole.
-#:
-#: MySQL is the only bundled backend with a *declared* key width; Postgres and
-#: SQLite use unbounded `TEXT`. The column is `VARBINARY(764)`: 191 characters
-#: at utf8mb4's four bytes each, under the 767-byte index limit of InnoDB's
-#: older COMPACT row format. It is the same column `MySQLStore` and
-#: `SQLAlchemyStore` create, so the three can share one table.
-#:
-#: If 191 is too tight, widen the column and tell the store::
-#:
-#:     ALTER TABLE justonce_keys MODIFY `key` VARBINARY(3072) NOT NULL;
-#:     DjangoStore(max_key_length=768)
-#:
-#: 3072 bytes is InnoDB's index limit on the DYNAMIC row format. The store
-#: cannot infer this: the DDL is `CREATE TABLE IF NOT EXISTS`, so an existing
-#: table keeps whatever width it was created with.
-MYSQL_KEY_LENGTH = 191
-
-#: DDL per vendor.
-#:
-#: The Postgres shape must stay byte-for-byte compatible with
-#: `PostgresStore.SCHEMA` — same table name, same column types. Both DDLs are
-#: `CREATE TABLE IF NOT EXISTS`, so in a database where both stores are used the
-#: one that runs first wins and the other silently inherits its shape. When the
-#: two disagreed on `response` (`JSONB` here, `TEXT` there) the loser read back
-#: a JSON string where the contract promises the response object. The MySQL
-#: shape is `MySQLStore.SCHEMA` for the same reason, and a test holds both to it.
-#:
-#: The MySQL key is `VARBINARY`, not `VARCHAR`, because a key is the same key
-#: only if it is the same string. A `VARCHAR` compares under its collation, and
-#: MySQL's default (`utf8mb4_0900_ai_ci`) ignores case and accents, so
-#: `charge:v1:Order-1` and `charge:v1:order-1` were one key and the second
-#: intent was read as a replay of the first. `utf8mb4_bin` fixes those two but
-#: pads spaces. Bytes compare exactly.
-_DDL = {
-    "postgresql": f"""
-CREATE TABLE IF NOT EXISTS {TABLE} (
-    key           TEXT PRIMARY KEY,
-    state         TEXT NOT NULL,
-    request_hash  TEXT NOT NULL,
-    response      JSONB,
-    attempts      INTEGER NOT NULL DEFAULT 1,
-    created_at    DOUBLE PRECISION NOT NULL,
-    updated_at    DOUBLE PRECISION NOT NULL,
-    expires_at    DOUBLE PRECISION
-)""",
-    "mysql": f"""
-CREATE TABLE IF NOT EXISTS {TABLE} (
-    `key`         VARBINARY({MYSQL_KEY_LENGTH * 4}) PRIMARY KEY,
-    state         VARCHAR(16) NOT NULL,
-    request_hash  VARCHAR(128) NOT NULL,
-    response      JSON,
-    attempts      INTEGER NOT NULL DEFAULT 1,
-    created_at    DOUBLE NOT NULL,
-    updated_at    DOUBLE NOT NULL,
-    expires_at    DOUBLE,
-    KEY justonce_keys_state_updated (state, updated_at)
-)
-""",
-    "sqlite": f"""
-CREATE TABLE IF NOT EXISTS {TABLE} (
-    key           TEXT PRIMARY KEY,
-    state         TEXT NOT NULL,
-    request_hash  TEXT NOT NULL,
-    response      TEXT,
-    attempts      INTEGER NOT NULL DEFAULT 1,
-    created_at    REAL NOT NULL,
-    updated_at    REAL NOT NULL,
-    expires_at    REAL
-)""",
-}
-
-#: Each vendor's own clock, as a Unix timestamp. Never the caller's — see
-#: `justonce.stores.base.Store.now` for why that distinction is the whole point.
-#:
-#: Postgres uses `clock_timestamp()`, not `now()`/`CURRENT_TIMESTAMP`: those are
-#: the *transaction's* start time and stay constant for its duration, and this
-#: store shares the caller's ambient transaction by default, so a claim taken
-#: inside a long-running transaction would measure its lease from whenever that
-#: transaction opened.
-#:
-#: On MySQL the statement's start time, which is replication-safe in a way
-#: `SYSDATE(6)` is not, read in UTC. Django leaves the session in the server's
-#: time zone, and `UNIX_TIMESTAMP(NOW(6))` in a zone with daylight saving is an
-#: hour early for the hour the clocks go back, so a lease taken then expires an
-#: hour too soon. `UTC_TIMESTAMP(6)` has no zone in it, and `TIMESTAMPDIFF`
-#: counts from the epoch in plain arithmetic.
-_NOW = {
-    "postgresql": "EXTRACT(EPOCH FROM clock_timestamp())",
-    "mysql": "TIMESTAMPDIFF(MICROSECOND, '1970-01-01', UTC_TIMESTAMP(6)) / 1e6",
-    "sqlite": "((julianday('now') - 2440587.5) * 86400.0)",
-}
-
-#: The atomic claim, per vendor. Every one of these is a single statement whose
-#: winner is decided by the unique constraint — never a SELECT then an INSERT.
-def _insert(vendor: str) -> str:
-    """The atomic claim for `vendor`, with the timestamps taken server-side.
-
-    Built per call rather than held in a dict because the clock expression is
-    interpolated into it, and a `{TABLE}`-style constant that also carries SQL
-    from `_NOW` is easier to read as a function than as a formatted literal.
-    """
-    now = _NOW[vendor]
-    cols = "created_at, updated_at, expires_at"
-    times = f"{now}, {now}, {now} + %s"
-    if vendor == "mysql":
-        # MySQL has no ON CONFLICT DO NOTHING, so a lost claim is the
-        # duplicate-key error, caught in `claim`. Not INSERT IGNORE: that turns
-        # every error into a warning, so an overlong key was cut to the column
-        # width and claimed as some other key.
-        return (
-            f"INSERT INTO {TABLE} (`key`, state, request_hash, {cols}) "
-            f"VALUES (%s, %s, %s, {times})"
-        )
-    conflict = (
-        "ON CONFLICT (key) DO NOTHING" if vendor == "postgresql" else "ON CONFLICT(key) DO NOTHING"
-    )
-    return (
-        f"INSERT INTO {TABLE} (key, state, request_hash, {cols}) "
-        f"VALUES (%s, %s, %s, {times}) {conflict}"
-    )
-
-
 #: Holds while a record is the one that was read. See `FencedStore`.
-_UNCHANGED = "AND state = %s AND attempts = %s AND updated_at = %s"
+_UNCHANGED = unchanged_clause("postgresql")
 
 
 class DjangoStore:
@@ -338,7 +225,6 @@ class DjangoStore:
         # Also before any write, so a refused claim leaves nothing behind.
         if self.external_effects and self.in_ambient_transaction():
             raise AmbientTransactionError(key, self.using)
-        now_sql = _NOW[self.vendor]
         try:
             with self._conn.cursor() as cur:
                 self._check_key_column(cur)
@@ -357,11 +243,7 @@ class DjangoStore:
                 self._claiming(
                     key,
                     lambda: cur.execute(
-                        f"UPDATE {TABLE} SET state = %s, request_hash = %s, "
-                        f"updated_at = {now_sql}, expires_at = {now_sql} + %s, "
-                        "attempts = attempts + 1, response = NULL "
-                        f"WHERE {self._key_col} = %s AND state = %s AND request_hash = %s "
-                        f"AND expires_at IS NOT NULL AND expires_at < {now_sql}",
+                        reclaim_sql(self.vendor),
                         [
                             State.IN_PROGRESS.value, request_hash, ttl_seconds,
                             key, State.IN_PROGRESS.value, request_hash,
@@ -522,8 +404,7 @@ class DjangoStore:
     def mark_unknown(self, key: str) -> None:
         with self._conn.cursor() as cur:
             cur.execute(
-                f"UPDATE {TABLE} SET state = %s, updated_at = {_NOW[self.vendor]}, "
-                f"expires_at = NULL WHERE {self._key_col} = %s",
+                mark_unknown_sql(self.vendor),
                 [State.UNKNOWN.value, key],
             )
 
@@ -532,28 +413,24 @@ class DjangoStore:
             return self._get(cur, key)
 
     def sweep(self, *, before: float | None = None) -> int:
-        cutoff = _NOW[self.vendor] if before is None else "%s"
         params: list[Any] = [State.SUCCEEDED.value, State.FAILED.value]
         if before is not None:
             params.append(before)
         with self._conn.cursor() as cur:
             cur.execute(
-                f"DELETE FROM {TABLE} WHERE state IN (%s, %s) "
-                f"AND expires_at IS NOT NULL AND expires_at < {cutoff}",
+                sweep_sql(self.vendor, has_before=before is not None),
                 params,
             )
             return int(cur.rowcount)
 
     def unresolved(self, *, older_than: float | None = None, limit: int = 100) -> list[Record]:
-        cutoff = _NOW[self.vendor] if older_than is None else "%s"
         params: list[Any] = [State.UNKNOWN.value]
         if older_than is not None:
             params.append(older_than)
         params.append(limit)
         with self._conn.cursor() as cur:
             cur.execute(
-                f"SELECT {self._cols} FROM {TABLE} WHERE state = %s "
-                f"AND updated_at <= {cutoff} ORDER BY updated_at ASC LIMIT %s",
+                unresolved_sql(self.vendor, cols=self._cols, has_older_than=older_than is not None),
                 params,
             )
             return [self._row(r) for r in cur.fetchall()]

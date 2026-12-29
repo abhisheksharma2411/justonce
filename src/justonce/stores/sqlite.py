@@ -19,6 +19,16 @@ from typing import Any
 
 from ..errors import StoreBusyError, StoreError
 from ._contention import contention
+from ._sql import (
+    DDL,
+    NOW,
+    insert_sql,
+    mark_unknown_sql,
+    reclaim_sql,
+    sweep_sql,
+    unchanged_clause,
+    unresolved_sql,
+)
 from .base import (
     LIKE_ESCAPE,
     Claim,
@@ -40,26 +50,17 @@ from .base import (
 #: caller whose clock is wrong. For a file-backed database every process shares
 #: one host clock, so this is the shared authority; `:memory:` is single-process
 #: and has nobody to disagree with.
-_NOW = "((julianday('now') - 2440587.5) * 86400.0)"
+_NOW = NOW["sqlite"]
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS justonce_keys (
-    key           TEXT    PRIMARY KEY,
-    state         TEXT    NOT NULL,
-    request_hash  TEXT    NOT NULL,
-    response      TEXT,
-    attempts      INTEGER NOT NULL DEFAULT 1,
-    created_at    REAL    NOT NULL,
-    updated_at    REAL    NOT NULL,
-    expires_at    REAL
-);
-CREATE INDEX IF NOT EXISTS justonce_keys_state_updated
-    ON justonce_keys (state, updated_at);
-"""
+_SCHEMA = (
+    DDL["sqlite"]
+    + ";\nCREATE INDEX IF NOT EXISTS justonce_keys_state_updated\n"
+    "    ON justonce_keys (state, updated_at);\n"
+)
 
 
 #: Holds while a record is the one that was read. See `FencedStore`.
-_UNCHANGED = "AND state = ? AND attempts = ? AND updated_at = ?"
+_UNCHANGED = unchanged_clause("sqlite")
 
 
 class SqliteStore:
@@ -166,12 +167,7 @@ class SqliteStore:
         with self._lock:
             try:
                 cur = self._conn.execute(
-                    f"""
-                    INSERT INTO justonce_keys
-                        (key, state, request_hash, created_at, updated_at, expires_at)
-                    VALUES (?, ?, ?, {_NOW}, {_NOW}, {_NOW} + ?)
-                    ON CONFLICT(key) DO NOTHING
-                    """,
+                    insert_sql("sqlite"),
                     (key, State.IN_PROGRESS.value, request_hash, ttl_seconds),
                 )
                 if cur.rowcount == 1:
@@ -188,17 +184,7 @@ class SqliteStore:
                 # prevent. A caller whose hash differs must lose here and meet
                 # the original hash in `_resolve_loser`.
                 cur = self._conn.execute(
-                    f"""
-                    UPDATE justonce_keys
-                       SET state = ?, request_hash = ?, updated_at = {_NOW},
-                           expires_at = {_NOW} + ?, attempts = attempts + 1,
-                           response = NULL
-                     WHERE key = ?
-                       AND state = ?
-                       AND request_hash = ?
-                       AND expires_at IS NOT NULL
-                       AND expires_at < {_NOW}
-                    """,
+                    reclaim_sql("sqlite"),
                     (
                         State.IN_PROGRESS.value, request_hash, ttl_seconds,
                         key, State.IN_PROGRESS.value, request_hash,
@@ -285,10 +271,7 @@ class SqliteStore:
     def mark_unknown(self, key: str) -> None:
         with self._lock:
             self._conn.execute(
-                f"""
-                UPDATE justonce_keys SET state = ?, updated_at = {_NOW}, expires_at = NULL
-                 WHERE key = ?
-                """,
+                mark_unknown_sql("sqlite"),
                 (State.UNKNOWN.value, key),
             )
 
@@ -299,35 +282,24 @@ class SqliteStore:
     def sweep(self, *, before: float | None = None) -> int:
         # `before=None` means "the store's clock" rather than the caller's, so a
         # skewed sweeper cannot delete a record that has not actually expired.
-        cutoff = _NOW if before is None else "?"
         params: list[Any] = [State.SUCCEEDED.value, State.FAILED.value]
         if before is not None:
             params.append(before)
         with self._lock:
             cur = self._conn.execute(
-                f"""
-                DELETE FROM justonce_keys
-                 WHERE state IN (?, ?)
-                   AND expires_at IS NOT NULL
-                   AND expires_at < {cutoff}
-                """,
+                sweep_sql("sqlite", has_before=before is not None),
                 params,
             )
             return cur.rowcount
 
     def unresolved(self, *, older_than: float | None = None, limit: int = 100) -> list[Record]:
-        cutoff = _NOW if older_than is None else "?"
         params: list[Any] = [State.UNKNOWN.value]
         if older_than is not None:
             params.append(older_than)
         params.append(limit)
         with self._lock:
             rows = self._conn.execute(
-                f"""
-                SELECT * FROM justonce_keys
-                 WHERE state = ? AND updated_at <= {cutoff}
-                 ORDER BY updated_at ASC LIMIT ?
-                """,
+                unresolved_sql("sqlite", cols="*", has_older_than=older_than is not None),
                 params,
             ).fetchall()
         return [self._row(r) for r in rows]
