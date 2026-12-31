@@ -477,3 +477,19 @@ class TestKeyWidth:
             store.claim("k" * 65, "hash", 60)
 
         assert store.lookup("k" * 65) is None
+
+
+def test_sqlite_debug_query_logging_formats_placeholders() -> None:
+    """Django DEBUG=True / CaptureQueriesContext formats SQLite queries with `%s`."""
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    store = _fresh()
+    with CaptureQueriesContext(connection) as ctx:
+        assert store.claim("dbg-1", "h1", ttl_seconds=60.0).won
+        store.mark_unknown("dbg-1")
+        assert len(store.unresolved()) == 1
+        assert store.claim("dbg-2", "h2", ttl_seconds=60.0).won
+        store.complete("dbg-2", '{"ok":true}', retention_seconds=0.0)
+        store.sweep()
+    assert len(ctx) > 0
