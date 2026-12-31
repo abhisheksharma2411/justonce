@@ -74,7 +74,7 @@ T = TypeVar("T")
 _MYSQL_DUP_ENTRY = 1062
 
 #: Holds while a record is the one that was read. See `FencedStore`.
-_UNCHANGED = unchanged_clause("postgresql")
+_UNCHANGED = unchanged_clause("postgresql", placeholder="%s")
 
 
 class DjangoStore:
@@ -243,7 +243,7 @@ class DjangoStore:
                 self._claiming(
                     key,
                     lambda: cur.execute(
-                        reclaim_sql(self.vendor),
+                        reclaim_sql(self.vendor, placeholder="%s"),
                         [
                             State.IN_PROGRESS.value, request_hash, ttl_seconds,
                             key, State.IN_PROGRESS.value, request_hash,
@@ -283,7 +283,7 @@ class DjangoStore:
         """Try the claiming insert. False when the key is already taken."""
         params = [key, State.IN_PROGRESS.value, request_hash, ttl_seconds]
         if self.vendor != "mysql":
-            cur.execute(_insert(self.vendor), params)
+            cur.execute(_insert(self.vendor, placeholder="%s"), params)
             return bool(cur.rowcount == 1)
         try:
             cur.execute(_insert("mysql"), params)
@@ -404,7 +404,7 @@ class DjangoStore:
     def mark_unknown(self, key: str) -> None:
         with self._conn.cursor() as cur:
             cur.execute(
-                mark_unknown_sql(self.vendor),
+                mark_unknown_sql(self.vendor, placeholder="%s"),
                 [State.UNKNOWN.value, key],
             )
 
@@ -418,7 +418,7 @@ class DjangoStore:
             params.append(before)
         with self._conn.cursor() as cur:
             cur.execute(
-                sweep_sql(self.vendor, has_before=before is not None),
+                sweep_sql(self.vendor, has_before=before is not None, placeholder="%s"),
                 params,
             )
             return int(cur.rowcount)
@@ -430,7 +430,12 @@ class DjangoStore:
         params.append(limit)
         with self._conn.cursor() as cur:
             cur.execute(
-                unresolved_sql(self.vendor, cols=self._cols, has_older_than=older_than is not None),
+                unresolved_sql(
+                    self.vendor,
+                    cols=self._cols,
+                    has_older_than=older_than is not None,
+                    placeholder="%s",
+                ),
                 params,
             )
             return [self._row(r) for r in cur.fetchall()]

@@ -28,6 +28,7 @@ from ._sql import (
     NOW,
     insert_sql,
     mark_unknown_sql,
+    reclaim_sql,
     sweep_sql,
     unchanged_clause,
     unresolved_sql,
@@ -201,18 +202,7 @@ class PostgresStore(KeepsConnections):
                 # hash on the record.
                 row = run_statement(
                     lambda: conn.execute(
-                        f"""
-                        UPDATE justonce_keys
-                           SET state = %s, request_hash = %s, updated_at = {_NOW},
-                               expires_at = {_NOW} + %s, attempts = attempts + 1,
-                               response = NULL
-                         WHERE key = %s
-                           AND state = %s
-                           AND request_hash = %s
-                           AND expires_at IS NOT NULL
-                           AND expires_at < {_NOW}
-                        RETURNING key
-                        """,
+                        reclaim_sql("postgresql") + " RETURNING key",
                         (
                             State.IN_PROGRESS.value, request_hash, ttl_seconds,
                             key, State.IN_PROGRESS.value, request_hash,
