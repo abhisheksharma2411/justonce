@@ -58,6 +58,7 @@ dev = [
     # the app has a login manager, and the tests drive the real extension.
     "flask-login>=0.6.3",
     "httpx>=0.27",
+    "hypothesis>=6.100",
     "sqlalchemy>=2.0",
     "celery>=5.3",
     "dramatiq>=1.15",
